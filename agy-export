@@ -297,7 +297,10 @@ def resolve_conversation(convs: List[ConversationInfo], query: str) -> Conversat
 
 
 def safe_filename(name: str) -> str:
-    cleaned = re.sub(r'[\\/:*?"<>|\s]+', "_", name).strip("_")
+    # Strip emoji/pictographs, replacement char, control chars, and invalid path chars; keep spaces
+    cleaned = re.sub(r"[\U0001F300-\U0001FAFF\u2600-\u27BF\uFE0F\u200D\uFFFD\x00-\x1f\x7f]", "", name)
+    cleaned = re.sub(r'[\\/:*?"<>|]+', " ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
     return (cleaned[:80] or "conversation") + ".md"
 
 

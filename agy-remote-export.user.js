@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Agy Remote Local Markdown Exporter
 // @namespace    http://127.0.0.1:18765/
-// @version      1.0.2
+// @version      1.0.3
 // @description  Add a floating Download .md button on Antigravity Remote that exports the conversation from local agy-export server.
 // @match        https://antigravity.google.com/r/*
 // @grant        GM_xmlhttpRequest
@@ -26,7 +26,8 @@
   function getPageTitle() {
     return (document.title || "")
       .replace(/\s*[—-]\s*Google Antigravity.*$/i, "")
-      .replace(/^[💬💤]\s*/, "")
+      .replace(/^[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\uFE0F\u200D\s]+/u, "")
+      .replace(/[\uD800-\uDFFF\uFFFD]/g, "")
       .trim();
   }
 
@@ -38,8 +39,10 @@
       } catch (_) {}
     }
     const title = (getPageTitle() || fallbackId || "conversation")
-      .replace(/[\\/:*?"<>|\s]+/g, "_")
-      .replace(/^_+|_+$/g, "")
+      .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\uFE0F\u200D\uFFFD\x00-\x1f\x7f]/gu, "")
+      .replace(/[\\/:*?"<>|]+/g, " ")
+      .replace(/\s+/g, " ")
+      .replace(/^[ .]+|[ .]+$/g, "")
       .slice(0, 80);
     return (title || fallbackId || "conversation") + ".md";
   }
