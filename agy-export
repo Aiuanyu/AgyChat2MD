@@ -154,6 +154,16 @@ def yaml_str(val: str) -> str:
     return json.dumps(val, ensure_ascii=False)
 
 
+def clean_title(text: str) -> str:
+    """Strip emoji, lone surrogates, replacement chars, and control characters from titles."""
+    cleaned = re.sub(
+        r"[\U0001F300-\U0001FAFF\u2600-\u27BF\uFE0F\u200D\uFFFD\uD800-\uDFFF\x00-\x1f\x7f]",
+        "",
+        text,
+    )
+    return " ".join(cleaned.split()).strip()
+
+
 def render_markdown(
     info: ConversationInfo,
     include_thinking: bool = False,
@@ -181,7 +191,7 @@ def render_markdown(
                 continue
 
     raw_title = info.title or title_override.strip() or info.preview[:60] or info.conversation_id
-    title = " ".join(raw_title.splitlines()).strip()
+    title = clean_title(raw_title) or info.conversation_id
     exported_at = datetime.now(TZ_UTC8).strftime("%Y-%m-%d %H:%M:%S +08:00")
     lines: List[str] = [
         "---",
@@ -297,8 +307,7 @@ def resolve_conversation(convs: List[ConversationInfo], query: str) -> Conversat
 
 
 def safe_filename(name: str) -> str:
-    # Strip emoji/pictographs, replacement char, control chars, and invalid path chars; keep spaces
-    cleaned = re.sub(r"[\U0001F300-\U0001FAFF\u2600-\u27BF\uFE0F\u200D\uFFFD\x00-\x1f\x7f]", "", name)
+    cleaned = clean_title(name)
     cleaned = re.sub(r'[\\/:*?"<>|]+', " ", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
     return (cleaned[:80] or "conversation") + ".md"
