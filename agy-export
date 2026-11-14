@@ -1,0 +1,625 @@
+#!/usr/bin/env python3
+"""Export local Antigravity (Agy) conversations to Markdown (CLI + Local Web GUI)."""
+
+from __future__ import annotations
+
+import argparse
+import html
+import json
+import os
+import re
+import sqlite3
+import sys
+import urllib.parse
+import webbrowser
+from dataclasses import dataclass, asdict
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+GEMINI_DIR = Path.home() / ".gemini"
+SUMMARIES_DB = GEMINI_DIR / "antigravity" / "conversation_summaries.db"
+BRAIN_ROOTS = [
+    GEMINI_DIR / "antigravity-cli" / "brain",
+    GEMINI_DIR / "antigravity" / "brain",
+    GEMINI_DIR / "antigravity-ide" / "brain",
+]
+
+USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
+STRIP_TAGS_RE = re.compile(
+    r"<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>.*?</(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>",
+    re.DOTALL,
+)
+
+
+@dataclass
+class ConversationInfo:
+    conversation_id: str
+    title: str
+    preview: str
+    step_count: int
+    last_modified_time: str
+    source: str
+    workspace_uris: str
+    transcript_path: Optional[str]
+
+
+def find_transcript(cid: str, app_data_dir: str = "") -> Optional[Path]:
+    """Locate transcript_full.jsonl (preferred) or transcript.jsonl for a conversation ID."""
+    roots: List[Path] = []
+    if app_data_dir:
+        roots.append(GEMINI_DIR / app_data_dir / "brain")
+    for r in BRAIN_ROOTS:
+        if r not in roots:
+            roots.append(r)
+
+    for root in roots:
+        for fname in ("transcript_full.jsonl", "transcript.jsonl"):
+            p = root / cid / ".system_generated" / "logs" / fname
+            try:
+                if p.is_file():
+                    return p
+            except OSError:
+                continue
+    return None
+
+
+def discover_conversations() -> List[ConversationInfo]:
+    """Load conversations from conversation_summaries.db and known brain directories."""
+    items: Dict[str, ConversationInfo] = {}
+
+    if SUMMARIES_DB.is_file():
+        uri = f"file:{urllib.parse.quote(str(SUMMARIES_DB))}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True)
+        try:
+            rows = conn.execute(
+                """
+                SELECT conversation_id, title, preview, step_count,
+                       last_modified_time, source, workspace_uris, app_data_dir
+                FROM conversation_summaries
+                ORDER BY last_modified_time DESC
+                """
+            ).fetchall()
+            for cid, title, preview, step_count, mtime, src, ws, appdir in rows:
+                tpath = find_transcript(cid, appdir or "")
+                items[cid] = ConversationInfo(
+                    conversation_id=cid,
+                    title=(title or "").strip(),
+                    preview=(preview or "").strip(),
+                    step_count=step_count or 0,
+                    last_modified_time=str(mtime or ""),
+                    source=(src or "IDE/APP").replace("CORTEX_TRAJECTORY_SOURCE_", ""),
+                    workspace_uris=ws or "",
+                    transcript_path=str(tpath) if tpath else None,
+                )
+        finally:
+            conn.close()
+
+    # Scan brain roots for any conversations missing from summaries DB
+    for root in BRAIN_ROOTS:
+        try:
+            if not root.is_dir():
+                continue
+            entries = list(root.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            if not entry.is_dir() or entry.name in items:
+                continue
+            tpath = find_transcript(entry.name)
+            if not tpath:
+                continue
+            mtime = datetime.fromtimestamp(tpath.stat().st_mtime, tz=timezone.utc).isoformat()
+            items[entry.name] = ConversationInfo(
+                conversation_id=entry.name,
+                title="",
+                preview="",
+                step_count=0,
+                last_modified_time=mtime,
+                source=root.parent.name,
+                workspace_uris="",
+                transcript_path=str(tpath),
+            )
+
+    return sorted(items.values(), key=lambda x: x.last_modified_time, reverse=True)
+
+
+def clean_user_content(text: str) -> str:
+    """Extract <USER_REQUEST> body if present and strip metadata tags."""
+    m = USER_REQUEST_RE.search(text)
+    if m:
+        return m.group(1).strip()
+    return STRIP_TAGS_RE.sub("", text).strip()
+
+
+def format_timestamp(ts: str) -> str:
+    if not ts:
+        return ""
+    return ts.replace("T", " ").replace("Z", " UTC")
+
+
+def render_markdown(
+    info: ConversationInfo,
+    include_thinking: bool = False,
+    include_tools: bool = False,
+    include_system: bool = False,
+    raw_user: bool = False,
+) -> str:
+    """Convert a conversation transcript JSONL file into clean Markdown."""
+    if not info.transcript_path:
+        raise FileNotFoundError(
+            f"No transcript.jsonl found for conversation {info.conversation_id}"
+        )
+
+    tpath = Path(info.transcript_path)
+    steps: List[Dict[str, Any]] = []
+    with tpath.open("r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                steps.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+
+    title = info.title or info.preview[:60] or info.conversation_id
+    lines: List[str] = [
+        f"# {title}",
+        "",
+        f"- **Conversation ID**: `{info.conversation_id}`",
+        f"- **Source**: `{info.source}`",
+        f"- **Last Modified**: `{info.last_modified_time}`",
+    ]
+    if info.workspace_uris:
+        lines.append(f"- **Workspace**: `{info.workspace_uris}`")
+    lines.extend([f"- **Exported At**: `{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}`", "", "---", ""])
+
+    system_types = {"SYSTEM_MESSAGE", "EPHEMERAL_MESSAGE", "CONVERSATION_HISTORY", "CHECKPOINT"}
+    tool_output_types = {"VIEW_FILE", "CODE_ACTION", "GENERIC", "ERROR_MESSAGE"}
+
+    for step in steps:
+        stype = step.get("type", "")
+        content = step.get("content") or ""
+        thinking = step.get("thinking") or ""
+        tool_calls = step.get("tool_calls") or []
+        ts = format_timestamp(step.get("created_at", ""))
+        model = step.get("model", "")
+
+        if stype == "USER_INPUT":
+            body = content if raw_user else clean_user_content(content)
+            if not body:
+                continue
+            lines.append(f"## 👤 User{f' ({ts})' if ts else ''}")
+            lines.append("")
+            lines.append(body)
+            lines.append("")
+            continue
+
+        if stype == "PLANNER_RESPONSE":
+            parts: List[str] = []
+            if include_thinking and thinking.strip():
+                parts.append(
+                    "<details>\n<summary>💭 Thinking</summary>\n\n"
+                    + thinking.strip()
+                    + "\n\n</details>"
+                )
+            if content.strip():
+                parts.append(content.strip())
+            if include_tools and tool_calls:
+                tc_json = json.dumps(tool_calls, ensure_ascii=False, indent=2)
+                parts.append(
+                    "<details>\n<summary>🔧 Tool Calls ("
+                    + str(len(tool_calls))
+                    + ")</summary>\n\n```json\n"
+                    + tc_json
+                    + "\n```\n\n</details>"
+                )
+            if not parts:
+                continue
+            meta = " · ".join(x for x in (model, ts) if x)
+            lines.append(f"## 🤖 Assistant{f' ({meta})' if meta else ''}")
+            lines.append("")
+            lines.extend(parts)
+            lines.append("")
+            continue
+
+        if stype in tool_output_types:
+            if not include_tools or not content.strip():
+                continue
+            lines.append(
+                f"<details>\n<summary>📎 {stype}{f' ({ts})' if ts else ''}</summary>\n\n```text\n"
+                + content.strip()
+                + "\n```\n\n</details>\n"
+            )
+            continue
+
+        if stype in system_types:
+            if not include_system or not content.strip():
+                continue
+            lines.append(
+                f"<details>\n<summary>⚙️ {stype}{f' ({ts})' if ts else ''}</summary>\n\n"
+                + content.strip()
+                + "\n\n</details>\n"
+            )
+            continue
+
+        if include_system and content.strip():
+            lines.append(f"### {stype}\n\n{content.strip()}\n")
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def resolve_conversation(convs: List[ConversationInfo], query: str) -> ConversationInfo:
+    if query == "latest":
+        for c in convs:
+            if c.transcript_path:
+                return c
+        raise ValueError("No conversations with an accessible transcript found.")
+
+    exact = [c for c in convs if c.conversation_id == query]
+    if exact:
+        return exact[0]
+
+    prefix = [c for c in convs if c.conversation_id.startswith(query)]
+    if len(prefix) == 1:
+        return prefix[0]
+    if len(prefix) > 1:
+        ids = ", ".join(c.conversation_id[:12] for c in prefix[:5])
+        raise ValueError(f"Ambiguous prefix '{query}', matches: {ids}")
+
+    raise ValueError(f"Conversation '{query}' not found.")
+
+
+def safe_filename(name: str) -> str:
+    cleaned = re.sub(r'[\\/:*?"<>|\s]+', "_", name).strip("_")
+    return (cleaned[:80] or "conversation") + ".md"
+
+
+GUI_HTML = """<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Agy Conversation Exporter</title>
+<style>
+  :root { color-scheme: light dark; --bg: #0f172a; --panel: #1e293b; --border: #334155; --text: #e2e8f0; --muted: #94a3b8; --accent: #38bdf8; }
+  @media (prefers-color-scheme: light) {
+    :root { --bg: #f8fafc; --panel: #ffffff; --border: #cbd5e1; --text: #0f172a; --muted: #64748b; --accent: #0284c7; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: var(--bg); color: var(--text); height: 100vh; display: flex; flex-direction: column; }
+  header { padding: 10px 16px; border-bottom: 1px solid var(--border); display: flex; gap: 12px; align-items: center; background: var(--panel); flex-wrap: wrap; }
+  header h1 { font-size: 16px; margin: 0; }
+  input[type="search"] { flex: 1; min-width: 220px; padding: 6px 10px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg); color: var(--text); }
+  label { font-size: 13px; display: flex; align-items: center; gap: 4px; cursor: pointer; }
+  button { padding: 6px 12px; border-radius: 6px; border: 1px solid var(--border); background: var(--panel); color: var(--text); cursor: pointer; font-size: 13px; }
+  button.primary { background: var(--accent); color: #fff; border-color: transparent; font-weight: 600; }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+  main { flex: 1; display: grid; grid-template-columns: 380px 1fr; min-height: 0; }
+  #list { border-right: 1px solid var(--border); overflow-y: auto; }
+  .item { padding: 10px 14px; border-bottom: 1px solid var(--border); cursor: pointer; }
+  .item:hover { background: rgba(56, 189, 248, 0.08); }
+  .item.active { background: rgba(56, 189, 248, 0.16); border-left: 3px solid var(--accent); }
+  .item.no-file { opacity: 0.5; }
+  .title { font-weight: 600; font-size: 14px; margin-bottom: 4px; word-break: break-word; }
+  .meta { font-size: 12px; color: var(--muted); display: flex; justify-content: space-between; gap: 8px; }
+  #preview-wrap { display: flex; flex-direction: column; min-height: 0; }
+  #toolbar { padding: 8px 14px; border-bottom: 1px solid var(--border); display: flex; gap: 8px; align-items: center; justify-content: space-between; background: var(--panel); }
+  #status { font-size: 12px; color: var(--muted); }
+  pre { margin: 0; padding: 16px; overflow: auto; flex: 1; white-space: pre-wrap; word-break: break-word; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; line-height: 1.55; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Agy Conversation Exporter</h1>
+  <input id="q" type="search" placeholder="搜尋標題、ID、摘要、workspace..." />
+  <label><input type="checkbox" id="opt-thinking" /> Thinking</label>
+  <label><input type="checkbox" id="opt-tools" /> Tool calls</label>
+  <label><input type="checkbox" id="opt-system" /> System</label>
+  <label><input type="checkbox" id="opt-raw" /> Raw user</label>
+</header>
+<main>
+  <div id="list"></div>
+  <div id="preview-wrap">
+    <div id="toolbar">
+      <span id="status">請從左側選擇一個對話</span>
+      <div>
+        <button id="btn-copy" disabled>複製 Markdown</button>
+        <button id="btn-dl" class="primary" disabled>下載 .md</button>
+      </div>
+    </div>
+    <pre id="preview"></pre>
+  </div>
+</main>
+<script>
+let convs = [];
+let selectedId = null;
+let currentMd = "";
+
+const elList = document.getElementById("list");
+const elQ = document.getElementById("q");
+const elPreview = document.getElementById("preview");
+const elStatus = document.getElementById("status");
+const btnCopy = document.getElementById("btn-copy");
+const btnDl = document.getElementById("btn-dl");
+
+function optsQuery() {
+  const p = new URLSearchParams();
+  if (document.getElementById("opt-thinking").checked) p.set("thinking", "1");
+  if (document.getElementById("opt-tools").checked) p.set("tools", "1");
+  if (document.getElementById("opt-system").checked) p.set("system", "1");
+  if (document.getElementById("opt-raw").checked) p.set("raw", "1");
+  return p.toString();
+}
+
+function renderList() {
+  const q = elQ.value.trim().toLowerCase();
+  const filtered = convs.filter(c => {
+    if (!q) return true;
+    return (c.title + " " + c.preview + " " + c.conversation_id + " " + c.workspace_uris).toLowerCase().includes(q);
+  });
+  elList.innerHTML = "";
+  for (const c of filtered) {
+    const div = document.createElement("div");
+    div.className = "item" + (c.conversation_id === selectedId ? " active" : "") + (c.transcript_path ? "" : " no-file");
+    const label = c.title || c.preview.slice(0, 60) || c.conversation_id.slice(0, 12);
+    div.innerHTML = `<div class="title"></div><div class="meta"><span>${c.source} · ${c.conversation_id.slice(0, 8)}</span><span>${(c.last_modified_time || "").slice(0, 16)}</span></div>`;
+    div.querySelector(".title").textContent = (c.transcript_path ? "" : "[無 transcript] ") + label;
+    div.onclick = () => selectConv(c.conversation_id);
+    elList.appendChild(div);
+  }
+}
+
+async function selectConv(id) {
+  selectedId = id;
+  renderList();
+  elStatus.textContent = "載入中...";
+  btnCopy.disabled = true;
+  btnDl.disabled = true;
+  const res = await fetch(`/api/export/${encodeURIComponent(id)}?${optsQuery()}`);
+  if (!res.ok) {
+    elPreview.textContent = await res.text();
+    elStatus.textContent = "無法讀取此對話";
+    return;
+  }
+  currentMd = await res.text();
+  elPreview.textContent = currentMd;
+  elStatus.textContent = `${id} (${currentMd.length.toLocaleString()} chars)`;
+  btnCopy.disabled = false;
+  btnDl.disabled = false;
+}
+
+elQ.oninput = renderList;
+for (const id of ["opt-thinking", "opt-tools", "opt-system", "opt-raw"]) {
+  document.getElementById(id).onchange = () => { if (selectedId) selectConv(selectedId); };
+}
+
+btnCopy.onclick = async () => {
+  await navigator.clipboard.writeText(currentMd);
+  btnCopy.textContent = "已複製！";
+  setTimeout(() => btnCopy.textContent = "複製 Markdown", 1500);
+};
+
+btnDl.onclick = () => {
+  if (!selectedId) return;
+  window.location.href = `/api/export/${encodeURIComponent(selectedId)}?download=1&${optsQuery()}`;
+};
+
+fetch("/api/conversations").then(r => r.json()).then(data => {
+  convs = data;
+  renderList();
+});
+</script>
+</body>
+</html>
+"""
+
+
+def run_gui(port: int, open_browser: bool = True) -> None:
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+        def _send_cors(self) -> None:
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "*")
+
+        def do_OPTIONS(self) -> None:
+            self.send_response(204)
+            self._send_cors()
+            self.end_headers()
+
+        def do_GET(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            if parsed.path == "/api/health":
+                body = b'{"ok":true}'
+                self.send_response(200)
+                self._send_cors()
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            if parsed.path == "/agy-remote-export.user.js":
+                js_path = Path(__file__).resolve().parent / "agy-remote-export.user.js"
+                if js_path.is_file():
+                    body = js_path.read_bytes()
+                    self.send_response(200)
+                    self._send_cors()
+                    self.send_header("Content-Type", "application/javascript; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
+            if parsed.path == "/":
+                body = GUI_HTML.encode("utf-8")
+                self.send_response(200)
+                self._send_cors()
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            if parsed.path == "/api/conversations":
+                convs = [asdict(c) for c in discover_conversations()]
+                body = json.dumps(convs, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self._send_cors()
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            if parsed.path.startswith("/api/export/"):
+                cid = urllib.parse.unquote(parsed.path[len("/api/export/"):])
+                qs = urllib.parse.parse_qs(parsed.query)
+                try:
+                    info = resolve_conversation(discover_conversations(), cid)
+                    md = render_markdown(
+                        info,
+                        include_thinking="thinking" in qs,
+                        include_tools="tools" in qs,
+                        include_system="system" in qs,
+                        raw_user="raw" in qs,
+                    )
+                except Exception as exc:
+                    err = str(exc).encode("utf-8")
+                    self.send_response(404)
+                    self._send_cors()
+                    self.send_header("Content-Type", "text/plain; charset=utf-8")
+                    self.end_headers()
+                    self.wfile.write(err)
+                    return
+
+                body = md.encode("utf-8")
+                self.send_response(200)
+                self._send_cors()
+                self.send_header("Content-Type", "text/markdown; charset=utf-8")
+                if "download" in qs:
+                    fname = safe_filename(info.title or info.conversation_id)
+                    self.send_header(
+                        "Content-Disposition",
+                        f"attachment; filename*=UTF-8''{urllib.parse.quote(fname)}",
+                    )
+                    self.send_header("Access-Control-Expose-Headers", "Content-Disposition")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            self.send_response(404)
+            self._send_cors()
+            self.end_headers()
+
+    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    actual_port = server.server_address[1]
+    url = f"http://127.0.0.1:{actual_port}/"
+    print(f"Agy Exporter server running at {url} (Ctrl+C to quit)")
+    if open_browser:
+        webbrowser.open(url)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nStopped.")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        prog="agy-export",
+        description="Export local Antigravity (Agy) conversations to Markdown.",
+    )
+    sub = parser.add_subparsers(dest="cmd")
+
+    p_list = sub.add_parser("list", help="List available conversations")
+    p_list.add_argument("-n", "--limit", type=int, default=30, help="Max rows to show")
+    p_list.add_argument("-s", "--search", default="", help="Filter by title/preview/ID")
+
+    p_gui = sub.add_parser("gui", help="Launch local browser GUI")
+    p_gui.add_argument("--port", type=int, default=18765, help="Port (default: 18765)")
+    p_gui.add_argument("--no-open", action="store_true", help="Do not open browser automatically")
+
+    p_srv = sub.add_parser("serve", help="Run headless local HTTP API for Tampermonkey / GUI")
+    p_srv.add_argument("--port", type=int, default=18765, help="Port (default: 18765)")
+
+    p_exp = sub.add_parser("export", help="Export a conversation to Markdown")
+    p_exp.add_argument("target", help="Conversation ID, unique prefix, or 'latest'")
+    p_exp.add_argument("-o", "--output", help="Output .md path (use '-' for stdout)")
+    p_exp.add_argument("--include-thinking", action="store_true")
+    p_exp.add_argument("--include-tools", action="store_true")
+    p_exp.add_argument("--include-system", action="store_true")
+    p_exp.add_argument("--raw-user", action="store_true")
+
+    # Shorthand: `agy-export <id>` or `agy-export --gui`
+    if len(sys.argv) == 1:
+        parser.print_help()
+        return 0
+
+    if sys.argv[1] not in ("list", "gui", "serve", "export", "-h", "--help"):
+        if sys.argv[1] == "--gui":
+            sys.argv[1] = "gui"
+        else:
+            sys.argv.insert(1, "export")
+
+    args = parser.parse_args()
+
+    if args.cmd == "gui":
+        run_gui(args.port, open_browser=not args.no_open)
+        return 0
+
+    if args.cmd == "serve":
+        run_gui(args.port, open_browser=False)
+        return 0
+
+    convs = discover_conversations()
+
+    if args.cmd == "list":
+        q = args.search.lower()
+        shown = 0
+        for c in convs:
+            hay = f"{c.conversation_id} {c.title} {c.preview} {c.workspace_uris}".lower()
+            if q and q not in hay:
+                continue
+            mark = "✓" if c.transcript_path else "✗"
+            label = (c.title or c.preview or "(no title)").replace("\n", " ")[:60]
+            print(f"{mark} {c.conversation_id[:8]}  {c.last_modified_time[:16]}  [{c.source}]  {label}")
+            shown += 1
+            if shown >= args.limit:
+                break
+        return 0
+
+    if args.cmd == "export":
+        info = resolve_conversation(convs, args.target)
+        md = render_markdown(
+            info,
+            include_thinking=args.include_thinking,
+            include_tools=args.include_tools,
+            include_system=args.include_system,
+            raw_user=args.raw_user,
+        )
+        if args.output == "-":
+            try:
+                sys.stdout.write(md)
+                sys.stdout.flush()
+            except BrokenPipeError:
+                pass
+        else:
+            out_path = Path(args.output) if args.output else Path(safe_filename(info.title or info.conversation_id))
+            if out_path.exists():
+                sys.stderr.write(f"Refusing to overwrite existing file: {out_path}\n")
+                return 1
+            out_path.write_text(md, encoding="utf-8")
+            print(f"Exported to {out_path}")
+        return 0
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
