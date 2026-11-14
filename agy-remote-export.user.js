@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Agy Remote Local Markdown Exporter
 // @namespace    http://127.0.0.1:18765/
-// @version      1.0.1
+// @version      1.0.2
 // @description  Add a floating Download .md button on Antigravity Remote that exports the conversation from local agy-export server.
 // @match        https://antigravity.google.com/r/*
 // @grant        GM_xmlhttpRequest
@@ -23,6 +23,13 @@
     return m2 ? m2[1] : null;
   }
 
+  function getPageTitle() {
+    return (document.title || "")
+      .replace(/\s*[—-]\s*Google Antigravity.*$/i, "")
+      .replace(/^[💬💤]\s*/, "")
+      .trim();
+  }
+
   function parseFilename(headers, fallbackId) {
     const m = headers.match(/filename\*=UTF-8''([^;\r\n]+)/i);
     if (m) {
@@ -30,9 +37,7 @@
         return decodeURIComponent(m[1].trim());
       } catch (_) {}
     }
-    const title = (document.title || fallbackId || "conversation")
-      .replace(/\s*[—-]\s*Google Antigravity.*$/i, "")
-      .replace(/^💬\s*/, "")
+    const title = (getPageTitle() || fallbackId || "conversation")
       .replace(/[\\/:*?"<>|\s]+/g, "_")
       .replace(/^_+|_+$/g, "")
       .slice(0, 80);
@@ -147,6 +152,8 @@
         return;
       }
       const qs = new URLSearchParams({ download: "1" });
+      const pageTitle = getPageTitle();
+      if (pageTitle) qs.set("title", pageTitle);
       if (document.getElementById("agy-exp-thinking").checked) qs.set("thinking", "1");
       if (document.getElementById("agy-exp-tools").checked) qs.set("tools", "1");
       if (document.getElementById("agy-exp-system").checked) qs.set("system", "1");

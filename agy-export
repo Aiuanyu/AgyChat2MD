@@ -13,7 +13,7 @@ import sys
 import urllib.parse
 import webbrowser
 from dataclasses import dataclass, asdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -25,6 +25,7 @@ BRAIN_ROOTS = [
     GEMINI_DIR / "antigravity" / "brain",
     GEMINI_DIR / "antigravity-ide" / "brain",
 ]
+TZ_UTC8 = timezone(timedelta(hours=8))
 
 USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
 STRIP_TAGS_RE = re.compile(
@@ -88,7 +89,7 @@ def discover_conversations() -> List[ConversationInfo]:
                     title=(title or "").strip(),
                     preview=(preview or "").strip(),
                     step_count=step_count or 0,
-                    last_modified_time=str(mtime or ""),
+                    last_modified_time=format_utc8(str(mtime or "")),
                     source=(src or "IDE/APP").replace("CORTEX_TRAJECTORY_SOURCE_", ""),
                     workspace_uris=ws or "",
                     transcript_path=str(tpath) if tpath else None,
@@ -110,7 +111,7 @@ def discover_conversations() -> List[ConversationInfo]:
             tpath = find_transcript(entry.name)
             if not tpath:
                 continue
-            mtime = datetime.fromtimestamp(tpath.stat().st_mtime, tz=timezone.utc).isoformat()
+            mtime = datetime.fromtimestamp(tpath.stat().st_mtime, tz=TZ_UTC8).strftime("%Y-%m-%d %H:%M:%S +08:00")
             items[entry.name] = ConversationInfo(
                 conversation_id=entry.name,
                 title="",
@@ -133,10 +134,24 @@ def clean_user_content(text: str) -> str:
     return STRIP_TAGS_RE.sub("", text).strip()
 
 
-def format_timestamp(ts: str) -> str:
+def format_utc8(ts: str) -> str:
+    """Parse an ISO/SQLite timestamp and convert it to UTC+8."""
     if not ts:
         return ""
-    return ts.replace("T", " ").replace("Z", " UTC")
+    s = ts.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(TZ_UTC8).strftime("%Y-%m-%d %H:%M:%S +08:00")
+    except ValueError:
+        return ts
+
+
+def yaml_str(val: str) -> str:
+    return json.dumps(val, ensure_ascii=False)
 
 
 def render_markdown(
@@ -145,6 +160,7 @@ def render_markdown(
     include_tools: bool = False,
     include_system: bool = False,
     raw_user: bool = False,
+    title_override: str = "",
 ) -> str:
     """Convert a conversation transcript JSONL file into clean Markdown."""
     if not info.transcript_path:
@@ -164,17 +180,25 @@ def render_markdown(
             except json.JSONDecodeError:
                 continue
 
-    title = info.title or info.preview[:60] or info.conversation_id
+    raw_title = info.title or title_override.strip() or info.preview[:60] or info.conversation_id
+    title = " ".join(raw_title.splitlines()).strip()
+    exported_at = datetime.now(TZ_UTC8).strftime("%Y-%m-%d %H:%M:%S +08:00")
     lines: List[str] = [
-        f"# {title}",
-        "",
-        f"- **Conversation ID**: `{info.conversation_id}`",
-        f"- **Source**: `{info.source}`",
-        f"- **Last Modified**: `{info.last_modified_time}`",
+        "---",
+        f"title: {yaml_str(title)}",
+        f"conversation_id: {yaml_str(info.conversation_id)}",
+        f"source: {yaml_str(info.source)}",
+        f"last_modified: {yaml_str(info.last_modified_time)}",
     ]
     if info.workspace_uris:
-        lines.append(f"- **Workspace**: `{info.workspace_uris}`")
-    lines.extend([f"- **Exported At**: `{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}`", "", "---", ""])
+        lines.append(f"workspace: {yaml_str(info.workspace_uris)}")
+    lines.extend([
+        f"exported_at: {yaml_str(exported_at)}",
+        "---",
+        "",
+        f"# {title}",
+        "",
+    ])
 
     system_types = {"SYSTEM_MESSAGE", "EPHEMERAL_MESSAGE", "CONVERSATION_HISTORY", "CHECKPOINT"}
     tool_output_types = {"VIEW_FILE", "CODE_ACTION", "GENERIC", "ERROR_MESSAGE"}
@@ -184,7 +208,7 @@ def render_markdown(
         content = step.get("content") or ""
         thinking = step.get("thinking") or ""
         tool_calls = step.get("tool_calls") or []
-        ts = format_timestamp(step.get("created_at", ""))
+        ts = format_utc8(step.get("created_at", ""))
         model = step.get("model", "")
 
         if stype == "USER_INPUT":
@@ -480,6 +504,7 @@ def run_gui(port: int, open_browser: bool = True) -> None:
             if parsed.path.startswith("/api/export/"):
                 cid = urllib.parse.unquote(parsed.path[len("/api/export/"):])
                 qs = urllib.parse.parse_qs(parsed.query)
+                title_override = qs.get("title", [""])[0].strip()
                 try:
                     info = resolve_conversation(discover_conversations(), cid)
                     md = render_markdown(
@@ -488,6 +513,7 @@ def run_gui(port: int, open_browser: bool = True) -> None:
                         include_tools="tools" in qs,
                         include_system="system" in qs,
                         raw_user="raw" in qs,
+                        title_override=title_override,
                     )
                 except Exception as exc:
                     err = str(exc).encode("utf-8")
@@ -503,7 +529,7 @@ def run_gui(port: int, open_browser: bool = True) -> None:
                 self._send_cors()
                 self.send_header("Content-Type", "text/markdown; charset=utf-8")
                 if "download" in qs:
-                    fname = safe_filename(info.title or info.conversation_id)
+                    fname = safe_filename(info.title or title_override or info.conversation_id)
                     self.send_header(
                         "Content-Disposition",
                         f"attachment; filename*=UTF-8''{urllib.parse.quote(fname)}",
