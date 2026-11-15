@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 GEMINI_DIR = Path.home() / ".gemini"
+CONFIG_PATH = Path.home() / ".config" / "agy-export" / "config.json"
 SUMMARIES_DB = GEMINI_DIR / "antigravity" / "conversation_summaries.db"
 BRAIN_ROOTS = [
     GEMINI_DIR / "antigravity-cli" / "brain",
@@ -313,6 +314,97 @@ def safe_filename(name: str) -> str:
     return (cleaned[:80] or "conversation") + ".md"
 
 
+def resolve_archive_dir(cli_dir: Optional[str] = None) -> Optional[Path]:
+    raw = cli_dir or os.environ.get("AGY_ARCHIVE_DIR", "").strip()
+    if not raw and CONFIG_PATH.is_file():
+        try:
+            cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            raw = str(cfg.get("archive_dir") or "").strip()
+        except Exception:
+            raw = ""
+    if not raw:
+        return None
+    p = Path(raw).expanduser()
+    return p if p.is_dir() else None
+
+
+def parse_frontmatter(md_path: Path) -> Dict[str, str]:
+    meta: Dict[str, str] = {}
+    try:
+        with md_path.open("r", encoding="utf-8", errors="ignore") as f:
+            first = f.readline().strip()
+            if first != "---":
+                return meta
+            for _ in range(30):
+                line = f.readline()
+                if not line or line.strip() == "---":
+                    break
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    v = v.strip()
+                    if (v.startswith('"') and v.endswith('"')) or (v.startswith("'") and v.endswith("'")):
+                        try:
+                            v = json.loads(v) if v.startswith('"') else v[1:-1]
+                        except Exception:
+                            v = v[1:-1]
+                    meta[k.strip()] = v
+    except OSError:
+        pass
+    return meta
+
+
+def check_archive_status(
+    cid: str, title_override: str, archive_dir: Optional[Path]
+) -> Dict[str, Any]:
+    info = resolve_conversation(discover_conversations(), cid)
+    current_time = info.last_modified_time
+    if not current_time and info.transcript_path:
+        t_mtime = Path(info.transcript_path).stat().st_mtime
+        current_time = datetime.fromtimestamp(t_mtime, tz=TZ_UTC8).strftime("%Y-%m-%d %H:%M:%S +08:00")
+
+    result: Dict[str, Any] = {
+        "conversation_id": info.conversation_id,
+        "archive_configured": archive_dir is not None,
+        "exists": False,
+        "file": "",
+        "saved_time": "",
+        "current_time": current_time,
+        "has_update": False,
+    }
+    if not archive_dir:
+        return result
+
+    target_name = safe_filename(info.title or title_override or info.conversation_id)
+    matched_path: Optional[Path] = None
+    matched_meta: Dict[str, str] = {}
+
+    for p in archive_dir.rglob("*.md"):
+        if any(part.startswith(".") for part in p.parts):
+            continue
+        fm = parse_frontmatter(p)
+        if fm.get("conversation_id") == info.conversation_id:
+            matched_path = p
+            matched_meta = fm
+            break
+        if matched_path is None and p.name == target_name:
+            matched_path = p
+            matched_meta = fm
+
+    if not matched_path:
+        return result
+
+    saved_time = matched_meta.get("last_modified") or matched_meta.get("exported_at") or ""
+    if not saved_time:
+        f_mtime = matched_path.stat().st_mtime
+        saved_time = datetime.fromtimestamp(f_mtime, tz=TZ_UTC8).strftime("%Y-%m-%d %H:%M:%S +08:00")
+
+    result["exists"] = True
+    result["file"] = matched_path.name
+    result["saved_time"] = saved_time
+    result["has_update"] = bool(current_time and saved_time and current_time > saved_time)
+    return result
+
+
 GUI_HTML = """<!doctype html>
 <html lang="zh-Hant">
 <head>
@@ -453,7 +545,7 @@ fetch("/api/conversations").then(r => r.json()).then(data => {
 """
 
 
-def run_gui(port: int, open_browser: bool = True) -> None:
+def run_gui(port: int, open_browser: bool = True, archive_dir: Optional[Path] = None) -> None:
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:
             pass
@@ -511,6 +603,28 @@ def run_gui(port: int, open_browser: bool = True) -> None:
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
+                return
+
+            if parsed.path.startswith("/api/status/"):
+                cid = urllib.parse.unquote(parsed.path[len("/api/status/"):])
+                qs = urllib.parse.parse_qs(parsed.query)
+                title_override = qs.get("title", [""])[0].strip()
+                try:
+                    data = check_archive_status(cid, title_override, archive_dir)
+                    body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+                    self.send_response(200)
+                    self._send_cors()
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                except Exception as exc:
+                    err = json.dumps({"error": str(exc)}, ensure_ascii=False).encode("utf-8")
+                    self.send_response(404)
+                    self._send_cors()
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.end_headers()
+                    self.wfile.write(err)
                 return
 
             if parsed.path.startswith("/api/export/"):
@@ -582,9 +696,11 @@ def main() -> int:
     p_gui = sub.add_parser("gui", help="Launch local browser GUI")
     p_gui.add_argument("--port", type=int, default=18765, help="Port (default: 18765)")
     p_gui.add_argument("--no-open", action="store_true", help="Do not open browser automatically")
+    p_gui.add_argument("--archive-dir", help="Local Markdown archive folder for status checks")
 
     p_srv = sub.add_parser("serve", help="Run headless local HTTP API for Tampermonkey / GUI")
     p_srv.add_argument("--port", type=int, default=18765, help="Port (default: 18765)")
+    p_srv.add_argument("--archive-dir", help="Local Markdown archive folder for status checks")
 
     p_exp = sub.add_parser("export", help="Export a conversation to Markdown")
     p_exp.add_argument("target", help="Conversation ID, unique prefix, or 'latest'")
@@ -608,11 +724,11 @@ def main() -> int:
     args = parser.parse_args()
 
     if args.cmd == "gui":
-        run_gui(args.port, open_browser=not args.no_open)
+        run_gui(args.port, open_browser=not args.no_open, archive_dir=resolve_archive_dir(args.archive_dir))
         return 0
 
     if args.cmd == "serve":
-        run_gui(args.port, open_browser=False)
+        run_gui(args.port, open_browser=False, archive_dir=resolve_archive_dir(args.archive_dir))
         return 0
 
     convs = discover_conversations()

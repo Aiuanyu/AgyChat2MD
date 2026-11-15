@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Agy Remote Local Markdown Exporter
 // @namespace    http://127.0.0.1:18765/
-// @version      1.0.5
+// @version      1.0.6
 // @description  Add a Download .md button above #antigravity.agentSidePanelInputBox (or archived chat box) on Antigravity Remote that exports from local agy-export server.
 // @match        https://antigravity.google.com/r/*
 // @match        https://antigravity.static.usercontent.goog/web/*
@@ -67,7 +67,30 @@
 
     window.addEventListener("message", (ev) => {
       if (ev.origin !== IFRAME_ORIGIN) return;
-      if (!ev.data || ev.data.type !== "AGY_LOCAL_EXPORT") return;
+      if (!ev.data) return;
+
+      if (ev.data.type === "AGY_LOCAL_STATUS_CHECK") {
+        const cid = getConversationId();
+        if (!cid || !ev.source) return;
+        const qs = new URLSearchParams();
+        const pageTitle = getPageTitle();
+        if (pageTitle) qs.set("title", pageTitle);
+        GM_xmlhttpRequest({
+          method: "GET",
+          url: `${LOCAL_BASE}/api/status/${encodeURIComponent(cid)}?${qs.toString()}`,
+          onload: (res) => {
+            if (res.status === 200) {
+              try {
+                const status = JSON.parse(res.responseText);
+                ev.source.postMessage({ type: "AGY_LOCAL_STATUS", status }, ev.origin);
+              } catch (_) {}
+            }
+          },
+        });
+        return;
+      }
+
+      if (ev.data.type !== "AGY_LOCAL_EXPORT") return;
 
       const reply = (ok) => {
         if (ev.source) {
@@ -113,12 +136,40 @@
 
   // --- Iframe: mounts button above #antigravity.agentSidePanelInputBox ---
   let exportBtn = null;
+  let lastStatus = null;
+
+  function applyStatus(status) {
+    lastStatus = status;
+    if (!exportBtn || exportBtn.disabled) return;
+    if (status && status.exists) {
+      if (status.has_update) {
+        exportBtn.textContent = "↻ 有更新 .md";
+        exportBtn.style.background = "#d97706";
+        exportBtn.title = `本機已有 ${status.file}\n已存時間：${status.saved_time}\n最新時間：${status.current_time}`;
+      } else {
+        exportBtn.textContent = "✓ 已最新 .md";
+        exportBtn.style.background = "#15803d";
+        exportBtn.title = `本機已有 ${status.file}\n最後更新：${status.saved_time}`;
+      }
+    } else {
+      exportBtn.textContent = "⬇ Export .md";
+      exportBtn.style.background = "#0284c7";
+      exportBtn.title = status && status.archive_configured ? "本機封存夾尚無此對話" : "匯出 Markdown";
+    }
+  }
+
+  function requestStatusCheck() {
+    window.top.postMessage({ type: "AGY_LOCAL_STATUS_CHECK" }, TOP_ORIGIN);
+  }
 
   window.addEventListener("message", (ev) => {
-    if (ev.origin !== TOP_ORIGIN) return;
-    if (ev.data && ev.data.type === "AGY_LOCAL_EXPORT_DONE" && exportBtn) {
-      exportBtn.textContent = "⬇ Export .md";
+    if (ev.origin !== TOP_ORIGIN || !ev.data) return;
+    if (ev.data.type === "AGY_LOCAL_STATUS") {
+      applyStatus(ev.data.status);
+    } else if (ev.data.type === "AGY_LOCAL_EXPORT_DONE" && exportBtn) {
       exportBtn.disabled = false;
+      applyStatus(lastStatus);
+      setTimeout(requestStatusCheck, 1000);
     }
   });
 
@@ -262,8 +313,15 @@
     wrap.appendChild(btn);
     wrap.appendChild(gear);
     box.parentElement.insertBefore(wrap, box);
+    requestStatusCheck();
   }
 
   mountButton();
   setInterval(mountButton, 1500);
+  setInterval(() => {
+    if (!document.hidden && exportBtn) requestStatusCheck();
+  }, 15000);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && exportBtn) requestStatusCheck();
+  });
 })();
