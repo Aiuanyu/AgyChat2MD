@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Agy Remote Local Markdown Exporter
 // @namespace    http://127.0.0.1:18765/
-// @version      1.0.4
-// @description  Add a Download .md button above #antigravity.agentSidePanelInputBox on Antigravity Remote that exports from local agy-export server.
+// @version      1.0.5
+// @description  Add a Download .md button above #antigravity.agentSidePanelInputBox (or archived chat box) on Antigravity Remote that exports from local agy-export server.
 // @match        https://antigravity.google.com/r/*
 // @match        https://antigravity.static.usercontent.goog/web/*
 // @grant        GM_xmlhttpRequest
@@ -123,10 +123,30 @@
   });
 
   function findInputBox() {
-    return (
+    const input =
       document.getElementById("antigravity.agentSidePanelInputBox") ||
-      document.querySelector("#antigravity.agentSidePanelInputBox")
-    );
+      document.querySelector("#antigravity.agentSidePanelInputBox");
+    if (input) return input;
+
+    // Fallback for archived chats ("This chat is archived." banner box)
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    let node;
+    while ((node = walker.nextNode())) {
+      if (node.nodeValue && node.nodeValue.includes("This chat is archived.")) {
+        let cur = node.parentElement;
+        const maxBoxH = window.innerHeight * 0.45;
+        while (
+          cur &&
+          cur.parentElement &&
+          cur.parentElement !== document.body &&
+          cur.parentElement.getBoundingClientRect().height < maxBoxH
+        ) {
+          cur = cur.parentElement;
+        }
+        return cur;
+      }
+    }
+    return null;
   }
 
   function mountButton() {
