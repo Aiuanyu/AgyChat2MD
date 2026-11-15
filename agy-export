@@ -353,56 +353,83 @@ def parse_frontmatter(md_path: Path) -> Dict[str, str]:
     return meta
 
 
-def check_archive_status(
-    cid: str, title_override: str, archive_dir: Optional[Path]
+def scan_archive_index(
+    archive_dir: Optional[Path],
+) -> Optional[Dict[str, Dict[str, Dict[str, str]]]]:
+    """Scan archive_dir once and return {'by_cid': ..., 'by_name': ...} maps."""
+    if not archive_dir or not archive_dir.is_dir():
+        return None
+    by_cid: Dict[str, Dict[str, str]] = {}
+    by_name: Dict[str, Dict[str, str]] = {}
+    for p in archive_dir.rglob("*.md"):
+        if any(part.startswith(".") for part in p.parts):
+            continue
+        fm = parse_frontmatter(p)
+        saved_time = fm.get("last_modified") or fm.get("exported_at") or ""
+        if not saved_time:
+            try:
+                f_mtime = p.stat().st_mtime
+                saved_time = datetime.fromtimestamp(f_mtime, tz=TZ_UTC8).strftime(
+                    "%Y-%m-%d %H:%M:%S +08:00"
+                )
+            except OSError:
+                saved_time = ""
+        entry = {"file": p.name, "saved_time": saved_time}
+        cid = fm.get("conversation_id", "").strip()
+        if cid and cid not in by_cid:
+            by_cid[cid] = entry
+        if p.name not in by_name:
+            by_name[p.name] = entry
+    return {"by_cid": by_cid, "by_name": by_name}
+
+
+def compute_archive_match(
+    info: ConversationInfo,
+    title_override: str,
+    index: Optional[Dict[str, Dict[str, Dict[str, str]]]],
 ) -> Dict[str, Any]:
-    info = resolve_conversation(discover_conversations(), cid)
     current_time = info.last_modified_time
     if not current_time and info.transcript_path:
         t_mtime = Path(info.transcript_path).stat().st_mtime
-        current_time = datetime.fromtimestamp(t_mtime, tz=TZ_UTC8).strftime("%Y-%m-%d %H:%M:%S +08:00")
+        current_time = datetime.fromtimestamp(t_mtime, tz=TZ_UTC8).strftime(
+            "%Y-%m-%d %H:%M:%S +08:00"
+        )
 
     result: Dict[str, Any] = {
         "conversation_id": info.conversation_id,
-        "archive_configured": archive_dir is not None,
+        "archive_configured": index is not None,
         "exists": False,
         "file": "",
         "saved_time": "",
         "current_time": current_time,
         "has_update": False,
+        "status": "" if index is None else "none",
     }
-    if not archive_dir:
+    if index is None:
         return result
 
-    target_name = safe_filename(info.title or title_override or info.conversation_id)
-    matched_path: Optional[Path] = None
-    matched_meta: Dict[str, str] = {}
-
-    for p in archive_dir.rglob("*.md"):
-        if any(part.startswith(".") for part in p.parts):
-            continue
-        fm = parse_frontmatter(p)
-        if fm.get("conversation_id") == info.conversation_id:
-            matched_path = p
-            matched_meta = fm
-            break
-        if matched_path is None and p.name == target_name:
-            matched_path = p
-            matched_meta = fm
-
-    if not matched_path:
+    matched = index["by_cid"].get(info.conversation_id)
+    if not matched:
+        target_name = safe_filename(info.title or title_override or info.conversation_id)
+        matched = index["by_name"].get(target_name)
+    if not matched:
         return result
 
-    saved_time = matched_meta.get("last_modified") or matched_meta.get("exported_at") or ""
-    if not saved_time:
-        f_mtime = matched_path.stat().st_mtime
-        saved_time = datetime.fromtimestamp(f_mtime, tz=TZ_UTC8).strftime("%Y-%m-%d %H:%M:%S +08:00")
-
+    saved_time = matched["saved_time"]
+    has_update = bool(current_time and saved_time and current_time > saved_time)
     result["exists"] = True
-    result["file"] = matched_path.name
+    result["file"] = matched["file"]
     result["saved_time"] = saved_time
-    result["has_update"] = bool(current_time and saved_time and current_time > saved_time)
+    result["has_update"] = has_update
+    result["status"] = "update" if has_update else "latest"
     return result
+
+
+def check_archive_status(
+    cid: str, title_override: str, archive_dir: Optional[Path]
+) -> Dict[str, Any]:
+    info = resolve_conversation(discover_conversations(), cid)
+    return compute_archive_match(info, title_override, scan_archive_index(archive_dir))
 
 
 GUI_HTML = """<!doctype html>
@@ -431,7 +458,12 @@ GUI_HTML = """<!doctype html>
   .item:hover { background: rgba(56, 189, 248, 0.08); }
   .item.active { background: rgba(56, 189, 248, 0.16); border-left: 3px solid var(--accent); }
   .item.no-file { opacity: 0.5; }
-  .title { font-weight: 600; font-size: 14px; margin-bottom: 4px; word-break: break-word; }
+  .title { font-weight: 600; font-size: 14px; margin-bottom: 4px; word-break: break-word; display: flex; justify-content: space-between; align-items: flex-start; gap: 6px; }
+  .badge { font-size: 11px; font-weight: 600; padding: 1px 6px; border-radius: 999px; white-space: nowrap; flex-shrink: 0; }
+  .badge.none { background: rgba(56, 189, 248, 0.16); color: var(--accent); }
+  .badge.update { background: rgba(217, 119, 6, 0.22); color: #f59e0b; }
+  .badge.latest { background: rgba(21, 128, 61, 0.22); color: #4ade80; }
+  select { padding: 5px 8px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg); color: var(--text); font-size: 13px; }
   .meta { font-size: 12px; color: var(--muted); display: flex; justify-content: space-between; gap: 8px; }
   #preview-wrap { display: flex; flex-direction: column; min-height: 0; }
   #toolbar { padding: 8px 14px; border-bottom: 1px solid var(--border); display: flex; gap: 8px; align-items: center; justify-content: space-between; background: var(--panel); }
@@ -443,6 +475,13 @@ GUI_HTML = """<!doctype html>
 <header>
   <h1>Agy Conversation Exporter</h1>
   <input id="q" type="search" placeholder="搜尋標題、ID、摘要、workspace..." />
+  <select id="f-status">
+    <option value="all">全部狀態</option>
+    <option value="none">未下載</option>
+    <option value="update">有更新</option>
+    <option value="latest">已最新</option>
+  </select>
+  <button id="btn-refresh" title="重新掃描本機封存夾">🔄</button>
   <label><input type="checkbox" id="opt-thinking" /> Thinking</label>
   <label><input type="checkbox" id="opt-tools" /> Tool calls</label>
   <label><input type="checkbox" id="opt-system" /> System</label>
@@ -468,6 +507,8 @@ let currentMd = "";
 
 const elList = document.getElementById("list");
 const elQ = document.getElementById("q");
+const elFilter = document.getElementById("f-status");
+const btnRefresh = document.getElementById("btn-refresh");
 const elPreview = document.getElementById("preview");
 const elStatus = document.getElementById("status");
 const btnCopy = document.getElementById("btn-copy");
@@ -482,19 +523,60 @@ function optsQuery() {
   return p.toString();
 }
 
+function updateFilterCounts() {
+  const counts = { all: convs.length, none: 0, update: 0, latest: 0 };
+  for (const c of convs) {
+    if (c.archive_status in counts) counts[c.archive_status]++;
+  }
+  const labels = {
+    all: `全部 (${counts.all})`,
+    none: `未下載 (${counts.none})`,
+    update: `有更新 (${counts.update})`,
+    latest: `已最新 (${counts.latest})`,
+  };
+  for (const opt of elFilter.options) {
+    if (labels[opt.value]) opt.textContent = labels[opt.value];
+  }
+}
+
 function renderList() {
   const q = elQ.value.trim().toLowerCase();
+  const st = elFilter.value;
   const filtered = convs.filter(c => {
+    if (st !== "all" && c.archive_status !== st) return false;
     if (!q) return true;
     return (c.title + " " + c.preview + " " + c.conversation_id + " " + c.workspace_uris).toLowerCase().includes(q);
   });
   elList.innerHTML = "";
+  const badgeMap = {
+    none: ["未下載", "none"],
+    update: ["↻ 有更新", "update"],
+    latest: ["✓ 已最新", "latest"],
+  };
   for (const c of filtered) {
     const div = document.createElement("div");
     div.className = "item" + (c.conversation_id === selectedId ? " active" : "") + (c.transcript_path ? "" : " no-file");
     const label = c.title || c.preview.slice(0, 60) || c.conversation_id.slice(0, 12);
-    div.innerHTML = `<div class="title"></div><div class="meta"><span>${c.source} · ${c.conversation_id.slice(0, 8)}</span><span>${(c.last_modified_time || "").slice(0, 16)}</span></div>`;
-    div.querySelector(".title").textContent = (c.transcript_path ? "" : "[無 transcript] ") + label;
+    const titleRow = document.createElement("div");
+    titleRow.className = "title";
+    const titleSpan = document.createElement("span");
+    titleSpan.textContent = (c.transcript_path ? "" : "[無 transcript] ") + label;
+    titleRow.appendChild(titleSpan);
+    if (c.archive_status && badgeMap[c.archive_status]) {
+      const [bText, bCls] = badgeMap[c.archive_status];
+      const badge = document.createElement("span");
+      badge.className = `badge ${bCls}`;
+      badge.textContent = bText;
+      if (c.archive_file) {
+        badge.title = `${c.archive_file}\n已存：${c.archive_saved_time}`;
+      }
+      titleRow.appendChild(badge);
+    }
+    const meta = document.createElement("div");
+    meta.className = "meta";
+    meta.innerHTML = `<span>${c.source} · ${c.conversation_id.slice(0, 8)}</span><span>${(c.last_modified_time || "").slice(0, 16)}</span>`;
+    div.appendChild(titleRow);
+    div.appendChild(meta);
     div.onclick = () => selectConv(c.conversation_id);
     elList.appendChild(div);
   }
@@ -520,6 +602,7 @@ async function selectConv(id) {
 }
 
 elQ.oninput = renderList;
+elFilter.onchange = renderList;
 for (const id of ["opt-thinking", "opt-tools", "opt-system", "opt-raw"]) {
   document.getElementById(id).onchange = () => { if (selectedId) selectConv(selectedId); };
 }
@@ -533,12 +616,19 @@ btnCopy.onclick = async () => {
 btnDl.onclick = () => {
   if (!selectedId) return;
   window.location.href = `/api/export/${encodeURIComponent(selectedId)}?download=1&${optsQuery()}`;
+  setTimeout(loadConversations, 1500);
 };
 
-fetch("/api/conversations").then(r => r.json()).then(data => {
-  convs = data;
-  renderList();
-});
+function loadConversations() {
+  fetch("/api/conversations").then(r => r.json()).then(data => {
+    convs = data;
+    updateFilterCounts();
+    renderList();
+  });
+}
+
+btnRefresh.onclick = loadConversations;
+loadConversations();
 </script>
 </body>
 </html>
@@ -595,7 +685,15 @@ def run_gui(port: int, open_browser: bool = True, archive_dir: Optional[Path] = 
                 return
 
             if parsed.path == "/api/conversations":
-                convs = [asdict(c) for c in discover_conversations()]
+                index = scan_archive_index(archive_dir)
+                convs = []
+                for c in discover_conversations():
+                    d = asdict(c)
+                    m = compute_archive_match(c, "", index)
+                    d["archive_status"] = m["status"]
+                    d["archive_file"] = m["file"]
+                    d["archive_saved_time"] = m["saved_time"]
+                    convs.append(d)
                 body = json.dumps(convs, ensure_ascii=False).encode("utf-8")
                 self.send_response(200)
                 self._send_cors()
