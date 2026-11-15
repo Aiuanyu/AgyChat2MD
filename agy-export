@@ -20,6 +20,7 @@ from typing import Any, Dict, List, Optional
 
 GEMINI_DIR = Path.home() / ".gemini"
 CONFIG_PATH = Path.home() / ".config" / "agy-export" / "config.json"
+TITLES_CACHE_PATH = Path.home() / ".config" / "agy-export" / "titles.json"
 SUMMARIES_DB = GEMINI_DIR / "antigravity" / "conversation_summaries.db"
 BRAIN_ROOTS = [
     GEMINI_DIR / "antigravity-cli" / "brain",
@@ -70,6 +71,7 @@ def find_transcript(cid: str, app_data_dir: str = "") -> Optional[Path]:
 def discover_conversations() -> List[ConversationInfo]:
     """Load conversations from conversation_summaries.db and known brain directories."""
     items: Dict[str, ConversationInfo] = {}
+    titles_cache = load_titles_cache()
 
     if SUMMARIES_DB.is_file():
         uri = f"file:{urllib.parse.quote(str(SUMMARIES_DB))}?mode=ro"
@@ -87,7 +89,7 @@ def discover_conversations() -> List[ConversationInfo]:
                 tpath = find_transcript(cid, appdir or "")
                 items[cid] = ConversationInfo(
                     conversation_id=cid,
-                    title=(title or "").strip(),
+                    title=titles_cache.get(cid) or (title or "").strip(),
                     preview=(preview or "").strip(),
                     step_count=step_count or 0,
                     last_modified_time=format_utc8(str(mtime or "")),
@@ -115,7 +117,7 @@ def discover_conversations() -> List[ConversationInfo]:
             mtime = datetime.fromtimestamp(tpath.stat().st_mtime, tz=TZ_UTC8).strftime("%Y-%m-%d %H:%M:%S +08:00")
             items[entry.name] = ConversationInfo(
                 conversation_id=entry.name,
-                title="",
+                title=titles_cache.get(entry.name, ""),
                 preview="",
                 step_count=0,
                 last_modified_time=mtime,
@@ -165,8 +167,38 @@ def clean_title(text: str) -> str:
     return " ".join(cleaned.split()).strip()
 
 
+def load_titles_cache() -> Dict[str, str]:
+    if not TITLES_CACHE_PATH.is_file():
+        return {}
+    try:
+        data = json.loads(TITLES_CACHE_PATH.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return {str(k): str(v) for k, v in data.items() if v}
+    except Exception:
+        pass
+    return {}
+
+
+def save_cached_title(cid: str, raw_title: str) -> None:
+    cleaned = clean_title(raw_title)
+    if not cleaned or cleaned.lower() in ("google antigravity", "antigravity"):
+        return
+    cache = load_titles_cache()
+    if cache.get(cid) == cleaned:
+        return
+    cache[cid] = cleaned
+    try:
+        TITLES_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        TITLES_CACHE_PATH.write_text(
+            json.dumps(cache, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+
+
 def resolve_title(info: ConversationInfo, title_override: str = "") -> str:
-    raw = info.title or title_override.strip() or info.preview[:60] or info.conversation_id
+    raw = title_override.strip() or info.title or info.preview[:60] or info.conversation_id
     return clean_title(raw) or info.conversation_id
 
 
@@ -711,6 +743,8 @@ def run_gui(port: int, open_browser: bool = True, archive_dir: Optional[Path] = 
                 cid = urllib.parse.unquote(parsed.path[len("/api/status/"):])
                 qs = urllib.parse.parse_qs(parsed.query)
                 title_override = qs.get("title", [""])[0].strip()
+                if title_override:
+                    save_cached_title(cid, title_override)
                 try:
                     data = check_archive_status(cid, title_override, archive_dir)
                     body = json.dumps(data, ensure_ascii=False).encode("utf-8")
@@ -733,6 +767,8 @@ def run_gui(port: int, open_browser: bool = True, archive_dir: Optional[Path] = 
                 cid = urllib.parse.unquote(parsed.path[len("/api/export/"):])
                 qs = urllib.parse.parse_qs(parsed.query)
                 title_override = qs.get("title", [""])[0].strip()
+                if title_override:
+                    save_cached_title(cid, title_override)
                 try:
                     info = resolve_conversation(discover_conversations(), cid)
                     md = render_markdown(

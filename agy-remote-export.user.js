@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Agy Remote Local Markdown Exporter
 // @namespace    http://127.0.0.1:18765/
-// @version      1.0.6
+// @version      1.0.7
 // @description  Add a Download .md button above #antigravity.agentSidePanelInputBox (or archived chat box) on Antigravity Remote that exports from local agy-export server.
 // @match        https://antigravity.google.com/r/*
 // @match        https://antigravity.static.usercontent.goog/web/*
@@ -64,6 +64,28 @@
       a.remove();
       setTimeout(() => URL.revokeObjectURL(url), 5000);
     }
+
+    let lastSyncedKey = "";
+    function syncTitleToLocal() {
+      const cid = getConversationId();
+      const pageTitle = getPageTitle();
+      if (!cid || !pageTitle) return;
+      const key = `${cid}::${pageTitle}`;
+      if (key === lastSyncedKey) return;
+      lastSyncedKey = key;
+      const qs = new URLSearchParams({ title: pageTitle });
+      GM_xmlhttpRequest({
+        method: "GET",
+        url: `${LOCAL_BASE}/api/status/${encodeURIComponent(cid)}?${qs.toString()}`,
+      });
+    }
+
+    syncTitleToLocal();
+    const titleEl = document.querySelector("title");
+    if (titleEl) {
+      new MutationObserver(syncTitleToLocal).observe(titleEl, { childList: true, characterData: true, subtree: true });
+    }
+    setInterval(syncTitleToLocal, 3000);
 
     window.addEventListener("message", (ev) => {
       if (ev.origin !== IFRAME_ORIGIN) return;
