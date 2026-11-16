@@ -1,0 +1,37 @@
+# AgyChat2MD (`agy-export`) — Project Guide
+
+Public repository: `https://github.com/Aiuanyu/AgyChat2MD`
+Git author for this repo: `Aiuanyu <aiuanyu777@gmail.com>`
+
+> Keep this repository 100% free of personal local paths (always use `Path.home()`), private nicknames, or credentials.
+
+## Architecture & Files
+
+- `agy-export` — Single-file Python 3.9+ executable (standard library only, zero third-party dependencies) providing:
+  - CLI (`list`, `export`, `latest`, `gui`, `serve`)
+  - Local HTTP server (`ThreadingHTTPServer` on `127.0.0.1:18765`, CORS enabled) serving the Web UI (`/`), JSON API (`/api/conversations`, `/api/status/<cid>`, `/api/export/<cid>`, `/api/health`), and userscript (`/agy-remote-export.user.js`).
+- `agy-remote-export.user.js` — Tampermonkey userscript for Antigravity Remote (`https://antigravity.google.com/r/*` and `https://antigravity.static.usercontent.goog/web/*`).
+
+## Local Data Sources & Config (`~/.gemini` & `~/.config`)
+
+- Conversation index: `~/.gemini/antigravity/conversation_summaries.db` (`conversation_summaries` table).
+- Transcripts: `.system_generated/logs/transcript_full.jsonl` (fallback `transcript.jsonl`) searched across `~/.gemini/{app_data_dir,antigravity-cli,antigravity,antigravity-ide}/brain/<cid>/`. Note: CLI sessions often have `app_data_dir='antigravity'` in the DB even though their `brain/` lives under `antigravity-cli/`.
+- Local config (never committed): `~/.config/agy-export/config.json` with `{"archive_dir": "<path>"}` (overridable via `--archive-dir` or `AGY_ARCHIVE_DIR`).
+- Web Remote title cache (never committed): `~/.config/agy-export/titles.json` mapping `conversation_id -> title`.
+
+## Key Design Decisions & Pitfalls
+
+1. **Python 3.9 compatibility**: Keep `from __future__ import annotations` and `typing` generics (`Optional`, `List`, `Dict`); `datetime.fromisoformat()` in 3.9 does not accept trailing `Z` (replace `Z` with `+00:00` before parsing).
+2. **UTC+8 everywhere**: All timestamps in `list`, Web UI, YAML frontmatter (`last_modified`, `exported_at`), and per-step headers must convert to `TZ_UTC8` (`+08:00`).
+3. **Unified title & filename resolution**: `resolve_title()` + `clean_title()` + `safe_filename()` are shared across CLI, Web UI, and `/api/export/`.
+   - Priority: explicit `title_override` → `titles.json` cache → DB `title` → `preview[:60]` → `conversation_id`.
+   - `clean_title()` strips emoji, lone UTF-16 surrogates, `\uFFFD`, and control chars.
+   - `safe_filename()` keeps normal spaces (no underscores `_`).
+4. **Tampermonkey cross-origin iframe + Trusted Types**:
+   - The chat input box (`#antigravity.agentSidePanelInputBox`, or `"This chat is archived."` banner for archived chats) lives inside the cross-origin iframe `https://antigravity.static.usercontent.goog/web/*`, while `conversation_id` (`?p=c/<uuid>`) and `document.title` live in the top window (`https://antigravity.google.com/r/*`).
+   - Top window and iframe communicate via `window.postMessage` (`AGY_LOCAL_STATUS_CHECK`, `AGY_LOCAL_STATUS`, `AGY_LOCAL_EXPORT`, `AGY_LOCAL_EXPORT_DONE`).
+   - `antigravity.google.com` enforces **Trusted Types** (`TrustedHTML`): never use `innerHTML` in the userscript; always build DOM nodes with `document.createElement` and `document.createTextNode`.
+   - Top window watches `<title>` mutations and syncs renamed/generated titles to `/api/status/<cid>?title=...` so local `titles.json` stays current.
+   - Use JS regex `/u` flag when stripping emoji so UTF-16 surrogate pairs are never split.
+5. **Web UI Light/Dark contrast**: Badge colors in `GUI_HTML` must use CSS variables under `:root` and `@media (prefers-color-scheme: light)` so `✓ 已最新` and `↻ 有更新` stay legible in light mode.
+6. **Runtime sync**: After editing `agy-export` or `agy-remote-export.user.js`, copy/install updated files to `~/bin/` (and restart `agy-export serve` if running; bump `@version` in `agy-remote-export.user.js` for Tampermonkey updates).
