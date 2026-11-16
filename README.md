@@ -4,7 +4,7 @@ Export local Google Antigravity (Agy) conversations—both CLI and IDE/App sessi
 
 1. **Single-command CLI** (`agy-export`)
 2. **Zero-dependency Local Web GUI** (`agy-export gui`) with archive status filtering (`未下載` / `有更新` / `已最新`)
-3. **Tampermonkey Userscript** (`agy-remote-export.user.js`) for Antigravity Remote (`https://antigravity.google.com/r/*`), mounting a **`⬇ Export .md`** button above `#antigravity.agentSidePanelInputBox` (or the `This chat is archived.` banner) backed by `agy-export serve`.
+3. **Embedded Tampermonkey Userscript** served directly by `agy-export` at `/agy-remote-export.user.js` for Antigravity Remote (`https://antigravity.google.com/r/*`), mounting a **`⬇ Export .md`** button above `#antigravity.agentSidePanelInputBox` (or the `This chat is archived.` banner) backed by `agy-export serve`.
 
 ## Requirements
 
@@ -13,10 +13,34 @@ Export local Google Antigravity (Agy) conversations—both CLI and IDE/App sessi
 
 ## Installation
 
+Download the single executable `agy-export` (from GitHub Releases or by cloning this repo):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Aiuanyu/AgyChat2MD/main/agy-export -o ~/.local/bin/agy-export
+chmod +x ~/.local/bin/agy-export
+```
+
+Or if cloning locally:
+
 ```bash
 chmod +x agy-export
 ln -sf "$(pwd)/agy-export" ~/.local/bin/agy-export
 ```
+
+## How to update
+
+Because the Web UI and Tampermonkey userscript are embedded inside the single `agy-export` executable, updating is a single-file operation that keeps backend and userscript versions in sync:
+
+1. **Replace `agy-export`**:
+   ```bash
+   curl -fsSL https://raw.githubusercontent.com/Aiuanyu/AgyChat2MD/main/agy-export -o ~/.local/bin/agy-export
+   chmod +x ~/.local/bin/agy-export
+   ```
+   *(If installed via symlink to a cloned repo, run `git pull` instead.)*
+2. **Restart the local server** (if `agy-export serve` / `gui` is running): stop it (`Ctrl+C` or `pkill -f "agy-export serve"`) and start `agy-export serve` again.
+3. **Update the Tampermonkey userscript**:
+   - The embedded script sets `@updateURL` and `@downloadURL` to `http://127.0.0.1:18765/agy-remote-export.user.js`.
+   - Click **"Check for userscript updates"** in Tampermonkey, or open `http://127.0.0.1:18765/agy-remote-export.user.js` (also linked in the Web GUI header) to apply immediately.
 
 ## CLI Usage
 

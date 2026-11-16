@@ -9,8 +9,8 @@ Git author for this repo: `Aiuanyu <aiuanyu777@gmail.com>`
 
 - `agy-export` — Single-file Python 3.9+ executable (standard library only, zero third-party dependencies) providing:
   - CLI (`list`, `export`, `latest`, `gui`, `serve`)
-  - Local HTTP server (`ThreadingHTTPServer` on `127.0.0.1:18765`, CORS enabled) serving the Web UI (`/`), JSON API (`/api/conversations`, `/api/status/<cid>`, `/api/export/<cid>`, `/api/health`), and userscript (`/agy-remote-export.user.js`).
-- `agy-remote-export.user.js` — Tampermonkey userscript for Antigravity Remote (`https://antigravity.google.com/r/*` and `https://antigravity.static.usercontent.goog/web/*`).
+  - Local HTTP server (`ThreadingHTTPServer` on `127.0.0.1:18765`, CORS enabled) serving the Web UI (`/`), JSON API (`/api/conversations`, `/api/status/<cid>`, `/api/export/<cid>`, `/api/health`), and embedded Tampermonkey userscript (`/agy-remote-export.user.js` from `USERSCRIPT_JS`).
+  - Embedded Tampermonkey userscript (`USERSCRIPT_JS`) for Antigravity Remote (`https://antigravity.google.com/r/*` and `https://antigravity.static.usercontent.goog/web/*`), with `@updateURL` and `@downloadURL` pointing to `http://127.0.0.1:18765/agy-remote-export.user.js`.
 
 ## Local Data Sources & Config (`~/.gemini` & `~/.config`)
 
@@ -34,4 +34,4 @@ Git author for this repo: `Aiuanyu <aiuanyu777@gmail.com>`
    - Top window watches `<title>` mutations and syncs renamed/generated titles to `/api/status/<cid>?title=...` so local `titles.json` stays current.
    - Use JS regex `/u` flag when stripping emoji so UTF-16 surrogate pairs are never split.
 5. **Web UI Light/Dark contrast**: Badge colors in `GUI_HTML` must use CSS variables under `:root` and `@media (prefers-color-scheme: light)` so `✓ 已最新` and `↻ 有更新` stay legible in light mode.
-6. **Runtime sync**: After editing `agy-export` or `agy-remote-export.user.js`, copy/install updated files to `~/bin/` (and restart `agy-export serve` if running; bump `@version` in `agy-remote-export.user.js` for Tampermonkey updates).
+6. **Runtime sync**: When updating `agy-export`, ensure `~/.local/bin/agy-export` (or `~/bin/agy-export`) symlinks to the repo file, restart `agy-export serve` if running, and bump `@version` inside `USERSCRIPT_JS` when changing the userscript.
