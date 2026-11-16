@@ -153,6 +153,23 @@ def format_utc8(ts: str) -> str:
         return ts
 
 
+def format_sup_utc8(ts: str) -> str:
+    """Parse an ISO/SQLite timestamp and convert it to 'YYYYMMDD H:MM +08:00' for <sup> lines."""
+    if not ts:
+        return ""
+    s = ts.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        dt8 = dt.astimezone(TZ_UTC8)
+        return f"{dt8.year:04d}{dt8.month:02d}{dt8.day:02d} {dt8.hour}:{dt8.minute:02d} +08:00"
+    except ValueError:
+        return ts
+
+
 def yaml_str(val: str) -> str:
     return json.dumps(val, ensure_ascii=False)
 
@@ -249,20 +266,27 @@ def render_markdown(
 
     system_types = {"SYSTEM_MESSAGE", "EPHEMERAL_MESSAGE", "CONVERSATION_HISTORY", "CHECKPOINT"}
     tool_output_types = {"VIEW_FILE", "CODE_ACTION", "GENERIC", "ERROR_MESSAGE"}
+    user_count = 0
+    agent_count = 0
 
     for step in steps:
         stype = step.get("type", "")
         content = step.get("content") or ""
         thinking = step.get("thinking") or ""
         tool_calls = step.get("tool_calls") or []
-        ts = format_utc8(step.get("created_at", ""))
+        raw_ts = step.get("created_at", "")
+        ts = format_utc8(raw_ts)
+        sup_ts = format_sup_utc8(raw_ts)
         model = step.get("model", "")
 
         if stype == "USER_INPUT":
             body = content if raw_user else clean_user_content(content)
             if not body:
                 continue
-            lines.append(f"## 👤 User{f' ({ts})' if ts else ''}")
+            user_count += 1
+            lines.append(f"## 👤 User {user_count}")
+            if sup_ts:
+                lines.append(f"<sup>{sup_ts}</sup>")
             lines.append("")
             lines.append(body)
             lines.append("")
@@ -289,8 +313,11 @@ def render_markdown(
                 )
             if not parts:
                 continue
-            meta = " · ".join(x for x in (model, ts) if x)
-            lines.append(f"## 🤖 Assistant{f' ({meta})' if meta else ''}")
+            agent_count += 1
+            model_meta = f" ({model})" if model else ""
+            lines.append(f"## 🤖 Agent {agent_count}{model_meta}")
+            if sup_ts:
+                lines.append(f"<sup>{sup_ts}</sup>")
             lines.append("")
             lines.extend(parts)
             lines.append("")
