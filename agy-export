@@ -516,10 +516,12 @@ def render_markdown(
 
     title = resolve_title(info, title_override)
     exported_at = datetime.now(TZ_UTC8).strftime("%Y-%m-%d %H:%M:%S +08:00")
+    conversation_url = f"https://antigravity.google.com/r/?p=c/{urllib.parse.quote(info.conversation_id, safe='')}"
     lines: List[str] = [
         "---",
         f"title: {yaml_str(title)}",
         f"conversation_id: {yaml_str(info.conversation_id)}",
+        f"conversation_url: {yaml_str(conversation_url)}",
         f"source: {yaml_str(info.source)}",
         f"last_modified: {yaml_str(info.last_modified_time)}",
     ]
