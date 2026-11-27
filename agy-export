@@ -16,7 +16,7 @@ from dataclasses import dataclass, asdict
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 GEMINI_DIR = Path.home() / ".gemini"
 CONFIG_PATH = Path.home() / ".config" / "agy-export" / "config.json"
@@ -32,6 +32,15 @@ TZ_UTC8 = timezone(timedelta(hours=8))
 USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
 STRIP_TAGS_RE = re.compile(
     r"<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>.*?</(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>",
+    re.DOTALL,
+)
+FENCE_OPEN_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})(.*)$")
+INLINE_SCAN_RE = re.compile(
+    r"\\[^\n]"
+    r"|(?<!`)(`+)(?!`)(.*?)(?<!`)\1(?!`)"
+    r"|<[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*>"
+    r"|<[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*>"
+    r"|(<(?:!--[^\n]*?--|/?[A-Za-z][A-Za-z0-9:._-]*(?:\s+[^\n<>]*)?/?|![A-Za-z][^\n<>]*|\?[^\n<>]*\?)>)",
     re.DOTALL,
 )
 
@@ -129,12 +138,264 @@ def discover_conversations() -> List[ConversationInfo]:
     return sorted(items.values(), key=lambda x: x.last_modified_time, reverse=True)
 
 
-def clean_user_content(text: str) -> str:
-    """Extract <USER_REQUEST> body if present and strip metadata tags."""
+def _transform_outside_code_blocks(
+    text: str, transform_para: Callable[[str], str]
+) -> str:
+    """Apply transform_para to paragraphs outside fenced code blocks."""
+    out: List[str] = []
+    plain_buf: List[str] = []
+    fence_char = ""
+    fence_len = 0
+
+    def flush_plain() -> None:
+        if not plain_buf:
+            return
+        chunk = "".join(plain_buf)
+        plain_buf.clear()
+        parts = re.split(r"(\n[ \t]*\n)", chunk)
+        for i, part in enumerate(parts):
+            if i % 2 == 0 and part:
+                out.append(transform_para(part))
+            else:
+                out.append(part)
+
+    for line in text.splitlines(keepends=True):
+        line_body = line.rstrip("\r\n")
+        if fence_char:
+            out.append(line)
+            stripped = line_body.lstrip(" \t")
+            indent = len(line_body) - len(stripped)
+            if indent <= 3 and stripped.rstrip(" \t"):
+                body = stripped.rstrip(" \t")
+                if len(body) >= fence_len and set(body) == {fence_char}:
+                    fence_char = ""
+                    fence_len = 0
+            continue
+
+        m = FENCE_OPEN_RE.match(line_body)
+        if m:
+            fence = m.group(1)
+            info = m.group(2)
+            if not (fence[0] == "`" and "`" in info):
+                flush_plain()
+                fence_char = fence[0]
+                fence_len = len(fence)
+                out.append(line)
+                continue
+
+        plain_buf.append(line)
+
+    flush_plain()
+    return "".join(out)
+
+
+def _escape_paragraph_tags(para: str) -> str:
+    if "<" not in para:
+        return para
+    return INLINE_SCAN_RE.sub(
+        lambda m: "\\" + m.group(3) if m.group(3) is not None else m.group(0),
+        para,
+    )
+
+
+def escape_markdown_tags(text: str) -> str:
+    """Escape HTML/XML-like <> tags outside fenced code blocks and inline code."""
+    if "<" not in text:
+        return text
+    return _transform_outside_code_blocks(text, _escape_paragraph_tags)
+
+
+LINE_FRAG_RE = re.compile(r"^L\d+(?:-L?\d+)?$")
+OBS_LINK_SCAN_RE = re.compile(
+    r"\\[^\n]"
+    r"|(?<!`)(`+)(?!`)(.*?)(?<!`)\1(?!`)"
+    r"|\[([^\[\]\n]*)\]\((?:<([^>\n]+)>|((?:[^()\s\n]|\([^()\s\n]*\))+))\)"
+    r"|<((?:file|obsidian)://[^\s<>]+)>"
+    r"|((?:file|obsidian)://[^\s<>\[\]()]+)",
+    re.DOTALL,
+)
+TRAILING_URL_PUNCT = ".,;:!?。，、；：）」』】"
+
+
+def _find_obsidian_vault_upwards(start: Path) -> Optional[Path]:
+    """Walk up from start (file or directory) to find a directory containing .obsidian."""
+    cur = start if start.is_dir() else start.parent
+    for candidate in (cur, *cur.parents):
+        try:
+            if (candidate / ".obsidian").is_dir():
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
+def resolve_vault_root(
+    cli_vault: Optional[str] = None,
+    archive_dir: Optional[Path] = None,
+    output_path: Optional[Path] = None,
+    workspace_uris: str = "",
+) -> Optional[Path]:
+    """Resolve the Obsidian vault root directory without hardcoding any paths."""
+    raw = (cli_vault or "").strip() or os.environ.get("AGY_VAULT_DIR", "").strip()
+    if not raw:
+        try:
+            if CONFIG_PATH.is_file():
+                cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+                raw = str(cfg.get("vault_dir") or "").strip()
+        except Exception:
+            raw = ""
+    if raw:
+        p = Path(raw).expanduser()
+        if p.is_dir():
+            return p
+
+    for base in (archive_dir or resolve_archive_dir(), output_path):
+        if base:
+            found = _find_obsidian_vault_upwards(base)
+            if found:
+                return found
+
+    if workspace_uris:
+        try:
+            uris = json.loads(workspace_uris)
+            if isinstance(uris, list):
+                for uri in uris:
+                    if isinstance(uri, str) and uri.startswith("file://"):
+                        parsed = urllib.parse.urlsplit(uri)
+                        if parsed.netloc in ("", "localhost"):
+                            p = Path(urllib.parse.unquote(parsed.path))
+                            found = _find_obsidian_vault_upwards(p)
+                            if found:
+                                return found
+        except Exception:
+            pass
+
+    return None
+
+
+def _url_to_wikilink(
+    url: str,
+    vault_root: Path,
+    vault_resolved: Path,
+    label: Optional[str] = None,
+) -> Optional[str]:
+    """Convert a file:// or obsidian:// URL inside vault_root into an Obsidian [[wikilink]]."""
+    if not (url.startswith("file://") or url.startswith("obsidian://")):
+        return None
+
+    parsed = urllib.parse.urlsplit(url)
+    target = ""
+    rel_path: Optional[Path] = None
+    frag = urllib.parse.unquote(parsed.fragment) if parsed.fragment else ""
+
+    if parsed.scheme == "file":
+        if parsed.netloc not in ("", "localhost"):
+            return None
+        raw_path = urllib.parse.unquote(parsed.path)
+        if not raw_path or raw_path.endswith("/"):
+            return None
+        file_path = Path(raw_path)
+        try:
+            rel_path = file_path.relative_to(vault_root)
+        except ValueError:
+            try:
+                rel_path = file_path.resolve().relative_to(vault_resolved)
+            except (ValueError, OSError):
+                return None
+
+        rel = rel_path.as_posix()
+        if not rel or rel == "." or rel.startswith(".obsidian/"):
+            return None
+        try:
+            if file_path.is_dir():
+                return None
+        except OSError:
+            pass
+        target = rel[:-3] if rel_path.suffix.lower() == ".md" else rel
+
+    elif parsed.scheme == "obsidian":
+        if parsed.netloc != "open":
+            return None
+        qs = urllib.parse.parse_qs(parsed.query)
+        vault_name = (qs.get("vault") or [""])[0]
+        file_param = (qs.get("file") or [""])[0]
+        if not file_param:
+            return None
+        if vault_name and vault_name != vault_root.name:
+            return None
+        rel = file_param.strip("/")
+        if not rel:
+            return None
+        rel_path = Path(rel)
+        target = rel[:-3] if rel.lower().endswith(".md") else rel
+
+    else:
+        return None
+
+    frag_part = f"#{frag}" if frag and not LINE_FRAG_RE.fullmatch(frag) else ""
+
+    if label is None:
+        return f"[[{target}{frag_part}]]"
+
+    clean_label = label.strip()
+    if not clean_label:
+        return f"[[{target}{frag_part}]]"
+
+    rel_posix = rel_path.as_posix()
+    redundant = {rel_path.name, rel_path.stem, rel_posix, target}
+    if clean_label in redundant:
+        return f"[[{target}{frag_part}]]"
+    return f"[[{target}{frag_part}|{clean_label}]]"
+
+
+def _convert_paragraph_obsidian_links(
+    para: str, vault_root: Path, vault_resolved: Path
+) -> str:
+    if "file://" not in para and "obsidian://" not in para:
+        return para
+
+    def repl(m: re.Match[str]) -> str:
+        if m.group(1) is not None:
+            return m.group(0)
+        if m.group(3) is not None:
+            label = m.group(3)
+            url = m.group(4) if m.group(4) is not None else m.group(5)
+            converted = _url_to_wikilink(url, vault_root, vault_resolved, label=label)
+            return converted if converted is not None else m.group(0)
+        if m.group(6) is not None:
+            converted = _url_to_wikilink(m.group(6), vault_root, vault_resolved)
+            return converted if converted is not None else m.group(0)
+        if m.group(7) is not None:
+            raw_url = m.group(7)
+            stripped = raw_url.rstrip(TRAILING_URL_PUNCT)
+            suffix = raw_url[len(stripped):]
+            converted = _url_to_wikilink(stripped, vault_root, vault_resolved)
+            return (converted + suffix) if converted is not None else m.group(0)
+        return m.group(0)
+
+    return OBS_LINK_SCAN_RE.sub(repl, para)
+
+
+def convert_obsidian_links(text: str, vault_root: Optional[Path]) -> str:
+    """Convert file:// and obsidian:// links pointing inside vault_root to [[wikilinks]]."""
+    if not vault_root or ("file://" not in text and "obsidian://" not in text):
+        return text
+    try:
+        vault_resolved = vault_root.resolve()
+    except OSError:
+        vault_resolved = vault_root
+    return _transform_outside_code_blocks(
+        text,
+        lambda para: _convert_paragraph_obsidian_links(para, vault_root, vault_resolved),
+    )
+
+
+def clean_user_content(text: str, vault_root: Optional[Path] = None) -> str:
+    """Extract <USER_REQUEST> body if present, strip metadata tags, convert Obs links, and escape <> tags."""
     m = USER_REQUEST_RE.search(text)
-    if m:
-        return m.group(1).strip()
-    return STRIP_TAGS_RE.sub("", text).strip()
+    body = m.group(1).strip() if m else STRIP_TAGS_RE.sub("", text).strip()
+    body = convert_obsidian_links(body, vault_root)
+    return escape_markdown_tags(body)
 
 
 def format_utc8(ts: str) -> str:
@@ -226,12 +487,20 @@ def render_markdown(
     include_system: bool = False,
     raw_user: bool = False,
     title_override: str = "",
+    vault_root: Optional[Path] = None,
+    convert_wikilinks: bool = True,
 ) -> str:
     """Convert a conversation transcript JSONL file into clean Markdown."""
     if not info.transcript_path:
         raise FileNotFoundError(
             f"No transcript.jsonl found for conversation {info.conversation_id}"
         )
+
+    effective_vault = (
+        (vault_root or resolve_vault_root(workspace_uris=info.workspace_uris))
+        if convert_wikilinks
+        else None
+    )
 
     tpath = Path(info.transcript_path)
     steps: List[Dict[str, Any]] = []
@@ -280,7 +549,7 @@ def render_markdown(
         model = step.get("model", "")
 
         if stype == "USER_INPUT":
-            body = content if raw_user else clean_user_content(content)
+            body = content if raw_user else clean_user_content(content, vault_root=effective_vault)
             if not body:
                 continue
             user_count += 1
@@ -295,13 +564,14 @@ def render_markdown(
         if stype == "PLANNER_RESPONSE":
             parts: List[str] = []
             if include_thinking and thinking.strip():
+                thinking_body = convert_obsidian_links(thinking.strip(), effective_vault)
                 parts.append(
                     "<details>\n<summary>💭 Thinking</summary>\n\n"
-                    + thinking.strip()
+                    + thinking_body
                     + "\n\n</details>"
                 )
             if content.strip():
-                parts.append(content.strip())
+                parts.append(convert_obsidian_links(content.strip(), effective_vault))
             if include_tools and tool_calls:
                 tc_json = json.dumps(tool_calls, ensure_ascii=False, indent=2)
                 parts.append(
@@ -379,10 +649,11 @@ def safe_filename(name: str) -> str:
 
 def resolve_archive_dir(cli_dir: Optional[str] = None) -> Optional[Path]:
     raw = cli_dir or os.environ.get("AGY_ARCHIVE_DIR", "").strip()
-    if not raw and CONFIG_PATH.is_file():
+    if not raw:
         try:
-            cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-            raw = str(cfg.get("archive_dir") or "").strip()
+            if CONFIG_PATH.is_file():
+                cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+                raw = str(cfg.get("archive_dir") or "").strip()
         except Exception:
             raw = ""
     if not raw:
@@ -702,10 +973,10 @@ USERSCRIPT_JS = r"""
 // ==UserScript==
 // @name         Agy Remote Local Markdown Exporter
 // @namespace    http://127.0.0.1:18765/
-// @version      1.0.8
+// @version      1.0.10
 // @updateURL    http://127.0.0.1:18765/agy-remote-export.user.js
 // @downloadURL  http://127.0.0.1:18765/agy-remote-export.user.js
-// @description  Add a Download .md button above #antigravity.agentSidePanelInputBox (or archived chat box) on Antigravity Remote that exports from local agy-export server.
+// @description  Add Download .md buttons above #antigravity.agentSidePanelInputBox (including split panes & archived chats) on Antigravity Remote that export from local agy-export server.
 // @match        https://antigravity.google.com/r/*
 // @match        https://antigravity.static.usercontent.goog/web/*
 // @grant        GM_xmlhttpRequest
@@ -717,37 +988,55 @@ USERSCRIPT_JS = r"""
   "use strict";
 
   const LOCAL_BASE = "http://127.0.0.1:18765";
-  const BTN_ID = "agy-local-export-wrap";
+  const BTN_CLASS = "agy-local-export-wrap";
   const TOP_ORIGIN = "https://antigravity.google.com";
   const IFRAME_ORIGIN = "https://antigravity.static.usercontent.goog";
+  const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
   const isTop = window.self === window.top;
 
-  // --- Top Window: handles conversation ID, title, and local HTTP export ---
+  // --- Top Window: handles conversation IDs, titles, and local HTTP export ---
   if (isTop) {
-    function getConversationId() {
+    function getConversationIds() {
       const p = new URLSearchParams(window.location.search).get("p") || "";
-      const m = p.match(/c\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i);
-      if (m) return m[1];
-      const m2 = window.location.href.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i);
-      return m2 ? m2[1] : null;
+      const pathPart = p.split("?")[0];
+      const m = pathPart.match(/c\/(.+)/i);
+      if (m) {
+        const ids = m[1].match(UUID_RE);
+        if (ids && ids.length) return ids;
+      }
+      const m2 = window.location.href.match(UUID_RE);
+      return m2 ? [m2[0]] : [];
     }
 
-    function getPageTitle() {
-      return (document.title || "")
+    function cleanTitle(raw) {
+      return (raw || "")
         .replace(/\s*[—-]\s*Google Antigravity.*$/i, "")
         .replace(/^[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\uFE0F\u200D\s]+/u, "")
         .replace(/[\uD800-\uDFFF\uFFFD]/g, "")
         .trim();
     }
 
-    function parseFilename(headers, fallbackId) {
+    function resolveCid(paneIndex, cidHint) {
+      const cids = getConversationIds();
+      if (cidHint && cids.includes(cidHint)) return cidHint;
+      if (typeof paneIndex === "number" && paneIndex >= 0 && paneIndex < cids.length) {
+        return cids[paneIndex];
+      }
+      return cids[0] || null;
+    }
+
+    function resolveTitleForPane(paneTitle) {
+      return cleanTitle(paneTitle);
+    }
+
+    function parseFilename(headers, fallbackId, titleHint) {
       const m = headers.match(/filename\*=UTF-8''([^;\r\n]+)/i);
       if (m) {
         try {
           return decodeURIComponent(m[1].trim());
         } catch (_) {}
       }
-      const title = (getPageTitle() || fallbackId || "conversation")
+      const title = (cleanTitle(titleHint) || fallbackId || "conversation")
         .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\uFE0F\u200D\uFFFD\x00-\x1f\x7f]/gu, "")
         .replace(/[\\/:*?"<>|]+/g, " ")
         .replace(/\s+/g, " ")
@@ -769,55 +1058,61 @@ USERSCRIPT_JS = r"""
     }
 
     let lastSyncedKey = "";
-    let lastIframeSource = null;
 
-    function pushStatusToIframe(status, targetWin, targetOrigin) {
-      if (targetWin) {
-        try {
-          targetWin.postMessage({ type: "AGY_LOCAL_STATUS", status }, targetOrigin || IFRAME_ORIGIN);
-          return;
-        } catch (_) {}
-      }
+    function broadcastRefreshToIframes() {
       for (const frame of document.querySelectorAll("iframe")) {
         try {
-          frame.contentWindow?.postMessage({ type: "AGY_LOCAL_STATUS", status }, IFRAME_ORIGIN);
+          frame.contentWindow?.postMessage({ type: "AGY_LOCAL_REFRESH_ALL" }, IFRAME_ORIGIN);
         } catch (_) {}
       }
     }
 
-    function queryAndPushStatus(targetWin, targetOrigin) {
-      const cid = getConversationId();
-      if (!cid) return;
+    function queryAndPushStatus(targetWin, targetOrigin, payload) {
+      const { requestId, paneIndex, paneTitle, cidHint } = payload || {};
+      const cid = resolveCid(paneIndex, cidHint);
+      if (!cid || !targetWin) return;
       const qs = new URLSearchParams();
-      const pageTitle = getPageTitle();
-      if (pageTitle) qs.set("title", pageTitle);
+      const title = resolveTitleForPane(paneTitle);
+      if (title) qs.set("title", title);
       GM_xmlhttpRequest({
         method: "GET",
         url: `${LOCAL_BASE}/api/status/${encodeURIComponent(cid)}?${qs.toString()}`,
         onload: (res) => {
+          let status;
           if (res.status === 200) {
             try {
-              const status = JSON.parse(res.responseText);
-              pushStatusToIframe(status, targetWin, targetOrigin);
-            } catch (_) {}
+              status = JSON.parse(res.responseText);
+            } catch (_) {
+              status = { error: "invalid_json" };
+            }
           } else {
-            pushStatusToIframe({ error: `HTTP ${res.status}` }, targetWin, targetOrigin);
+            status = { error: `HTTP ${res.status}` };
           }
+          try {
+            targetWin.postMessage(
+              { type: "AGY_LOCAL_STATUS", requestId, paneIndex, cid, status },
+              targetOrigin || IFRAME_ORIGIN
+            );
+          } catch (_) {}
         },
         onerror: () => {
-          pushStatusToIframe({ error: "connect_failed" }, targetWin, targetOrigin);
+          try {
+            targetWin.postMessage(
+              { type: "AGY_LOCAL_STATUS", requestId, paneIndex, cid, status: { error: "connect_failed" } },
+              targetOrigin || IFRAME_ORIGIN
+            );
+          } catch (_) {}
         },
       });
     }
 
     function syncTitleToLocal() {
-      const cid = getConversationId();
-      const pageTitle = getPageTitle();
-      if (!cid) return;
-      const key = `${cid}::${pageTitle}`;
+      const cids = getConversationIds();
+      if (!cids.length) return;
+      const key = `${cids.join("+")}::${document.title || ""}`;
       if (key === lastSyncedKey) return;
       lastSyncedKey = key;
-      queryAndPushStatus(lastIframeSource, IFRAME_ORIGIN);
+      broadcastRefreshToIframes();
     }
 
     syncTitleToLocal();
@@ -833,20 +1128,20 @@ USERSCRIPT_JS = r"""
       if (!ev.data) return;
 
       if (ev.data.type === "AGY_LOCAL_STATUS_CHECK") {
-        if (ev.source) lastIframeSource = ev.source;
-        queryAndPushStatus(ev.source, ev.origin);
+        queryAndPushStatus(ev.source, ev.origin, ev.data);
         return;
       }
 
       if (ev.data.type !== "AGY_LOCAL_EXPORT") return;
 
+      const { requestId, paneIndex, paneTitle, cidHint } = ev.data;
       const reply = (ok) => {
         if (ev.source) {
-          ev.source.postMessage({ type: "AGY_LOCAL_EXPORT_DONE", ok }, ev.origin);
+          ev.source.postMessage({ type: "AGY_LOCAL_EXPORT_DONE", requestId, paneIndex, ok }, ev.origin);
         }
       };
 
-      const cid = getConversationId();
+      const cid = resolveCid(paneIndex, cidHint);
       if (!cid) {
         alert("無法從目前網址解析 conversation ID。");
         reply(false);
@@ -855,8 +1150,8 @@ USERSCRIPT_JS = r"""
 
       const opts = ev.data.options || {};
       const qs = new URLSearchParams({ download: "1" });
-      const pageTitle = getPageTitle();
-      if (pageTitle) qs.set("title", pageTitle);
+      const title = resolveTitleForPane(paneTitle);
+      if (title) qs.set("title", title);
       if (opts.thinking) qs.set("thinking", "1");
       if (opts.tools) qs.set("tools", "1");
       if (opts.system) qs.set("system", "1");
@@ -867,7 +1162,7 @@ USERSCRIPT_JS = r"""
         onload: (res) => {
           reply(res.status === 200);
           if (res.status === 200) {
-            const fname = parseFilename(res.responseHeaders || "", cid);
+            const fname = parseFilename(res.responseHeaders || "", cid, title);
             triggerDownload(res.responseText, fname);
           } else {
             alert(`匯出失敗 (${res.status})：\n${res.responseText}`);
@@ -882,65 +1177,98 @@ USERSCRIPT_JS = r"""
     return;
   }
 
-  // --- Iframe: mounts button above #antigravity.agentSidePanelInputBox ---
-  let exportBtn = null;
-  let lastStatus = null;
+  // --- Iframe: mounts buttons above each #antigravity.agentSidePanelInputBox ---
+  let nextReqId = 1;
+  const entryMap = new Map();
+  const pendingRequests = new Map();
 
-  function applyStatus(status) {
-    lastStatus = status;
-    if (!exportBtn || exportBtn.disabled) return;
+  function applyStatus(entry, status) {
+    entry.lastStatus = status;
+    const btn = entry.btn;
+    if (!btn || btn.disabled) return;
     if (status && status.exists) {
       if (status.has_update) {
-        exportBtn.textContent = "↻ 有更新 .md";
-        exportBtn.style.background = "#d97706";
-        exportBtn.title = `本機已有 ${status.file}\n已存時間：${status.saved_time}\n最新時間：${status.current_time}`;
+        btn.textContent = "↻ 有更新 .md";
+        btn.style.background = "#d97706";
+        btn.title = `本機已有 ${status.file}\n已存時間：${status.saved_time}\n最新時間：${status.current_time}`;
       } else {
-        exportBtn.textContent = "✓ 已最新 .md";
-        exportBtn.style.background = "#15803d";
-        exportBtn.title = `本機已有 ${status.file}\n最後更新：${status.saved_time}`;
+        btn.textContent = "✓ 已最新 .md";
+        btn.style.background = "#15803d";
+        btn.title = `本機已有 ${status.file}\n最後更新：${status.saved_time}`;
       }
     } else if (status && status.error) {
-      exportBtn.textContent = "⬇ Export .md";
-      exportBtn.style.background = "#0284c7";
-      exportBtn.title =
+      btn.textContent = "⬇ Export .md";
+      btn.style.background = "#0284c7";
+      btn.title =
         status.error === "connect_failed"
           ? "無法連線本機 agy-export 服務 (127.0.0.1:18765)"
           : `狀態檢查失敗：${status.error}`;
     } else {
-      exportBtn.textContent = "⬇ Export .md";
-      exportBtn.style.background = "#0284c7";
-      exportBtn.title = status && status.archive_configured ? "本機封存夾尚無此對話" : "匯出 Markdown (尚未設定封存夾)";
+      btn.textContent = "⬇ Export .md";
+      btn.style.background = "#0284c7";
+      btn.title = status && status.archive_configured ? "本機封存夾尚無此對話" : "匯出 Markdown (尚未設定封存夾)";
     }
   }
 
-  function requestStatusCheck() {
-    window.top.postMessage({ type: "AGY_LOCAL_STATUS_CHECK" }, TOP_ORIGIN);
+  function requestStatusCheck(entry) {
+    const requestId = nextReqId++;
+    pendingRequests.set(requestId, entry);
+    window.top.postMessage(
+      {
+        type: "AGY_LOCAL_STATUS_CHECK",
+        requestId,
+        paneIndex: entry.paneIndex,
+        paneTitle: entry.paneTitle,
+        cidHint: entry.cidHint,
+      },
+      TOP_ORIGIN
+    );
+  }
+
+  function refreshAllStatuses() {
+    for (const entry of entryMap.values()) {
+      requestStatusCheck(entry);
+    }
   }
 
   window.addEventListener("message", (ev) => {
     if (ev.origin !== TOP_ORIGIN || !ev.data) return;
+    if (ev.data.type === "AGY_LOCAL_REFRESH_ALL") {
+      refreshAllStatuses();
+      return;
+    }
+    const entry = pendingRequests.get(ev.data.requestId);
+    if (!entry) return;
+    pendingRequests.delete(ev.data.requestId);
     if (ev.data.type === "AGY_LOCAL_STATUS") {
-      applyStatus(ev.data.status);
-    } else if (ev.data.type === "AGY_LOCAL_EXPORT_DONE" && exportBtn) {
-      exportBtn.disabled = false;
-      applyStatus(lastStatus);
-      setTimeout(requestStatusCheck, 1000);
+      applyStatus(entry, ev.data.status);
+    } else if (ev.data.type === "AGY_LOCAL_EXPORT_DONE") {
+      entry.btn.disabled = false;
+      applyStatus(entry, entry.lastStatus);
+      setTimeout(() => requestStatusCheck(entry), 1000);
     }
   });
 
-  function findInputBox() {
-    const input =
-      document.getElementById("antigravity.agentSidePanelInputBox") ||
-      document.querySelector("#antigravity.agentSidePanelInputBox");
-    if (input) return input;
+  function findInputBoxes() {
+    const boxes = [];
+    const seen = new Set();
+    const addBox = (el) => {
+      if (!el || !el.parentElement || seen.has(el)) return;
+      seen.add(el);
+      boxes.push(el);
+    };
+
+    for (const el of document.querySelectorAll('#antigravity.agentSidePanelInputBox, [id="antigravity.agentSidePanelInputBox"]')) {
+      addBox(el);
+    }
 
     // Fallback for archived chats ("This chat is archived." banner box)
     const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
     let node;
+    const maxBoxH = window.innerHeight * 0.45;
     while ((node = walker.nextNode())) {
       if (node.nodeValue && node.nodeValue.includes("This chat is archived.")) {
         let cur = node.parentElement;
-        const maxBoxH = window.innerHeight * 0.45;
         while (
           cur &&
           cur.parentElement &&
@@ -949,19 +1277,49 @@ USERSCRIPT_JS = r"""
         ) {
           cur = cur.parentElement;
         }
-        return cur;
+        addBox(cur);
       }
     }
-    return null;
+
+    boxes.sort((a, b) => {
+      if (a === b) return 0;
+      return a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1;
+    });
+    return boxes;
   }
 
-  function mountButton() {
-    if (document.getElementById(BTN_ID)) return;
-    const box = findInputBox();
-    if (!box || !box.parentElement) return;
+  function getPaneTitleForBox(box) {
+    let cur = box.parentElement;
+    while (cur && cur !== document.body) {
+      const segs = cur.querySelectorAll('[data-testid="breadcrumb-segment"][aria-label^="Conversation: "]');
+      if (segs.length === 1) {
+        const seg = segs[0];
+        const label = seg.getAttribute("aria-label") || "";
+        return label.replace(/^Conversation:\s*/, "").trim() || (seg.textContent || "").trim();
+      }
+      if (segs.length > 1) break;
+      cur = cur.parentElement;
+    }
+    return "";
+  }
 
+  function findCidHintByTitle(paneTitle) {
+    if (!paneTitle) return null;
+    const matches = [];
+    for (const a of document.querySelectorAll('a[href*="/c/"]')) {
+      const aria = (a.getAttribute("aria-label") || "").trim();
+      const text = (a.textContent || "").trim();
+      if (aria === paneTitle || text === paneTitle) {
+        const m = (a.getAttribute("href") || "").match(/\/c\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i);
+        if (m && !matches.includes(m[1])) matches.push(m[1]);
+      }
+    }
+    return matches.length === 1 ? matches[0] : null;
+  }
+
+  function createEntryForBox(box, paneIndex, paneTitle, cidHint) {
     const wrap = document.createElement("div");
-    wrap.id = BTN_ID;
+    wrap.className = BTN_CLASS;
     Object.assign(wrap.style, {
       position: "relative",
       display: "flex",
@@ -993,10 +1351,11 @@ USERSCRIPT_JS = r"""
       gap: "6px",
     });
 
-    for (const [id, labelText] of [
-      ["agy-exp-thinking", "Thinking"],
-      ["agy-exp-tools", "Tool calls"],
-      ["agy-exp-system", "System"],
+    const checkboxes = {};
+    for (const [key, labelText] of [
+      ["thinking", "Thinking"],
+      ["tools", "Tool calls"],
+      ["system", "System"],
     ]) {
       const lbl = document.createElement("label");
       Object.assign(lbl.style, {
@@ -1007,7 +1366,7 @@ USERSCRIPT_JS = r"""
       });
       const cb = document.createElement("input");
       cb.type = "checkbox";
-      cb.id = id;
+      checkboxes[key] = cb;
       lbl.appendChild(cb);
       lbl.appendChild(document.createTextNode(labelText));
       panel.appendChild(lbl);
@@ -1027,7 +1386,6 @@ USERSCRIPT_JS = r"""
       cursor: "pointer",
       lineHeight: "1.3",
     });
-    exportBtn = btn;
 
     const gear = document.createElement("button");
     gear.type = "button";
@@ -1044,6 +1402,17 @@ USERSCRIPT_JS = r"""
       lineHeight: "1.3",
     });
 
+    const entry = {
+      box,
+      wrap,
+      btn,
+      paneIndex,
+      paneTitle,
+      cidHint,
+      lastStatus: null,
+      lastMetaKey: `${paneIndex}::${paneTitle}::${cidHint || ""}`,
+    };
+
     gear.onclick = () => {
       panel.style.display = panel.style.display === "none" ? "flex" : "none";
     };
@@ -1051,13 +1420,19 @@ USERSCRIPT_JS = r"""
     btn.onclick = () => {
       btn.textContent = "⏳ 匯出中...";
       btn.disabled = true;
+      const requestId = nextReqId++;
+      pendingRequests.set(requestId, entry);
       window.top.postMessage(
         {
           type: "AGY_LOCAL_EXPORT",
+          requestId,
+          paneIndex: entry.paneIndex,
+          paneTitle: entry.paneTitle,
+          cidHint: entry.cidHint,
           options: {
-            thinking: !!document.getElementById("agy-exp-thinking")?.checked,
-            tools: !!document.getElementById("agy-exp-tools")?.checked,
-            system: !!document.getElementById("agy-exp-system")?.checked,
+            thinking: !!checkboxes.thinking.checked,
+            tools: !!checkboxes.tools.checked,
+            system: !!checkboxes.system.checked,
           },
         },
         TOP_ORIGIN
@@ -1068,23 +1443,56 @@ USERSCRIPT_JS = r"""
     wrap.appendChild(btn);
     wrap.appendChild(gear);
     box.parentElement.insertBefore(wrap, box);
-    lastStatus = null;
-    requestStatusCheck();
-    setTimeout(() => {
-      if (lastStatus === null && exportBtn) requestStatusCheck();
-    }, 1000);
-    setTimeout(() => {
-      if (lastStatus === null && exportBtn) requestStatusCheck();
-    }, 3000);
+    return entry;
   }
 
-  mountButton();
-  setInterval(mountButton, 1500);
+  function mountButtons() {
+    const boxes = findInputBoxes();
+    const activeSet = new Set(boxes);
+
+    for (const [box, entry] of entryMap.entries()) {
+      if (!activeSet.has(box) || !document.body.contains(entry.wrap)) {
+        entry.wrap.remove();
+        entryMap.delete(box);
+      }
+    }
+
+    boxes.forEach((box, idx) => {
+      const paneTitle = getPaneTitleForBox(box);
+      const cidHint = findCidHintByTitle(paneTitle);
+      const metaKey = `${idx}::${paneTitle}::${cidHint || ""}`;
+      let entry = entryMap.get(box);
+      if (!entry) {
+        entry = createEntryForBox(box, idx, paneTitle, cidHint);
+        entryMap.set(box, entry);
+        requestStatusCheck(entry);
+        setTimeout(() => {
+          if (entry.lastStatus === null && document.body.contains(entry.wrap)) {
+            requestStatusCheck(entry);
+          }
+        }, 1000);
+        setTimeout(() => {
+          if (entry.lastStatus === null && document.body.contains(entry.wrap)) {
+            requestStatusCheck(entry);
+          }
+        }, 3000);
+      } else if (entry.lastMetaKey !== metaKey) {
+        entry.paneIndex = idx;
+        entry.paneTitle = paneTitle;
+        entry.cidHint = cidHint;
+        entry.lastMetaKey = metaKey;
+        requestStatusCheck(entry);
+      }
+    });
+  }
+
+  mountButtons();
+  setInterval(mountButtons, 1500);
   setInterval(() => {
-    if (!document.hidden && exportBtn) requestStatusCheck();
+    if (!document.hidden) refreshAllStatuses();
   }, 15000);
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden && exportBtn) requestStatusCheck();
+    if (!document.hidden) refreshAllStatuses();
   });
 })();
 """
@@ -1190,6 +1598,10 @@ def run_gui(port: int, open_browser: bool = True, archive_dir: Optional[Path] = 
                     save_cached_title(cid, title_override)
                 try:
                     info = resolve_conversation(discover_conversations(), cid)
+                    vault_root = resolve_vault_root(
+                        archive_dir=archive_dir,
+                        workspace_uris=info.workspace_uris,
+                    )
                     md = render_markdown(
                         info,
                         include_thinking="thinking" in qs,
@@ -1197,6 +1609,7 @@ def run_gui(port: int, open_browser: bool = True, archive_dir: Optional[Path] = 
                         include_system="system" in qs,
                         raw_user="raw" in qs,
                         title_override=title_override,
+                        vault_root=vault_root,
                     )
                 except Exception as exc:
                     err = str(exc).encode("utf-8")
@@ -1266,6 +1679,8 @@ def main() -> int:
     p_exp.add_argument("--include-tools", action="store_true")
     p_exp.add_argument("--include-system", action="store_true")
     p_exp.add_argument("--raw-user", action="store_true")
+    p_exp.add_argument("--vault-dir", help="Obsidian vault root for converting note URLs to [[wikilinks]]")
+    p_exp.add_argument("--no-wikilinks", action="store_true", help="Do not convert Obsidian note URLs to [[wikilinks]]")
 
     # Shorthand: `agy-export <id>` or `agy-export --gui`
     if len(sys.argv) == 1:
@@ -1307,12 +1722,21 @@ def main() -> int:
 
     if args.cmd == "export":
         info = resolve_conversation(convs, args.target)
+        out_target = Path(args.output) if args.output and args.output != "-" else None
+        vault_root = None if args.no_wikilinks else resolve_vault_root(
+            cli_vault=args.vault_dir,
+            archive_dir=resolve_archive_dir(),
+            output_path=out_target,
+            workspace_uris=info.workspace_uris,
+        )
         md = render_markdown(
             info,
             include_thinking=args.include_thinking,
             include_tools=args.include_tools,
             include_system=args.include_system,
             raw_user=args.raw_user,
+            vault_root=vault_root,
+            convert_wikilinks=not args.no_wikilinks,
         )
         if args.output == "-":
             try:
