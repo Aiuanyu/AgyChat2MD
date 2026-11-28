@@ -93,31 +93,41 @@ def discover_conversations() -> List[ConversationInfo]:
     titles_cache = load_titles_cache()
 
     if SUMMARIES_DB.is_file():
-        uri = f"file:{urllib.parse.quote(str(SUMMARIES_DB))}?mode=ro"
-        conn = sqlite3.connect(uri, uri=True)
-        try:
-            rows = conn.execute(
-                """
-                SELECT conversation_id, title, preview, step_count,
-                       last_modified_time, source, workspace_uris, app_data_dir
-                FROM conversation_summaries
-                ORDER BY last_modified_time DESC
-                """
-            ).fetchall()
-            for cid, title, preview, step_count, mtime, src, ws, appdir in rows:
-                tpath = find_transcript(cid, appdir or "")
-                items[cid] = ConversationInfo(
-                    conversation_id=cid,
-                    title=titles_cache.get(cid) or (title or "").strip(),
-                    preview=(preview or "").strip(),
-                    step_count=step_count or 0,
-                    last_modified_time=format_utc8(str(mtime or "")),
-                    source=(src or "IDE/APP").replace("CORTEX_TRAJECTORY_SOURCE_", ""),
-                    workspace_uris=ws or "",
-                    transcript_path=str(tpath) if tpath else None,
-                )
-        finally:
-            conn.close()
+        rows = []
+        for qs_params in ("mode=ro", "mode=ro&immutable=1"):
+            uri = f"file:{urllib.parse.quote(str(SUMMARIES_DB))}?{qs_params}"
+            conn = None
+            try:
+                conn = sqlite3.connect(uri, uri=True, timeout=3.0)
+                rows = conn.execute(
+                    """
+                    SELECT conversation_id, title, preview, step_count,
+                           last_modified_time, source, workspace_uris, app_data_dir
+                    FROM conversation_summaries
+                    ORDER BY last_modified_time DESC
+                    """
+                ).fetchall()
+                break
+            except sqlite3.Error:
+                rows = []
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+        for cid, title, preview, step_count, mtime, src, ws, appdir in rows:
+            tpath = find_transcript(cid, appdir or "")
+            items[cid] = ConversationInfo(
+                conversation_id=cid,
+                title=titles_cache.get(cid) or (title or "").strip(),
+                preview=(preview or "").strip(),
+                step_count=step_count or 0,
+                last_modified_time=format_utc8(str(mtime or "")),
+                source=(src or "IDE/APP").replace("CORTEX_TRAJECTORY_SOURCE_", ""),
+                workspace_uris=ws or "",
+                transcript_path=str(tpath) if tpath else None,
+            )
 
     # Scan brain roots for any conversations missing from summaries DB
     for root in BRAIN_ROOTS:
@@ -824,12 +834,14 @@ def _epoch_to_utc8(ts: float) -> str:
 
 
 def _get_agy_ls_credentials() -> tuple[str, str]:
+    cached = _read_json_file(AGY_LS_CACHE_PATH, {})
+    c_addr = str(cached.get("address") or "").strip()
+    c_token = str(cached.get("csrf_token") or "").strip()
+    if c_addr and c_token:
+        return c_addr, c_token
     addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
     token = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
-    if addr and token:
-        return addr, token
-    cached = _read_json_file(AGY_LS_CACHE_PATH, {})
-    return str(cached.get("address") or "").strip(), str(cached.get("csrf_token") or "").strip()
+    return addr, token
 
 
 def fetch_agy_live_states() -> tuple[bool, Dict[str, Dict[str, Any]]]:
@@ -2616,12 +2628,31 @@ function render() {
 }
 
 async function loadDashboard() {
+  if (window.__dashLoading) return;
+  window.__dashLoading = true;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 8000);
   try {
-    const res = await fetch("/api/dashboard");
+    const res = await fetch("/api/dashboard", { signal: ctrl.signal, cache: "no-store" });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
     lastData = await res.json();
     render();
   } catch (err) {
-    elContent.innerHTML = `<div class="empty">讀取失敗：${esc(err.message)}</div>`;
+    if (lastData) {
+      const warn = document.getElementById("dash-warn-pill");
+      if (!warn) {
+        const span = document.createElement("span");
+        span.id = "dash-warn-pill";
+        span.className = "pill wait";
+        span.textContent = "⚠️ 連線中斷，自動重試中...";
+        elPills.appendChild(span);
+      }
+    } else {
+      elContent.innerHTML = `<div class="empty">讀取失敗：${esc(err.message)}</div>`;
+    }
+  } finally {
+    clearTimeout(timer);
+    window.__dashLoading = false;
   }
 }
 
@@ -2902,7 +2933,10 @@ def run_gui(port: int, open_browser: bool = True, archive_dir: Optional[Path] = 
                 return
 
             if parsed.path == "/api/dashboard":
-                self._send_json(200, build_dashboard_payload())
+                try:
+                    self._send_json(200, build_dashboard_payload())
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
                 return
 
             if parsed.path == "/api/tmux/capture":
@@ -3040,7 +3074,10 @@ def run_gui(port: int, open_browser: bool = True, archive_dir: Optional[Path] = 
             self._send_cors()
             self.end_headers()
 
-    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    class ReuseThreadingHTTPServer(ThreadingHTTPServer):
+        allow_reuse_address = True
+
+    server = ReuseThreadingHTTPServer(("127.0.0.1", port), Handler)
     actual_port = server.server_address[1]
     url = f"http://127.0.0.1:{actual_port}/"
     print(f"Agy Exporter server running at {url} (Ctrl+C to quit)")
