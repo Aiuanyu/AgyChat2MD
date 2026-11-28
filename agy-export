@@ -27,6 +27,9 @@ CONFIG_PATH = Path.home() / ".config" / "agy-export" / "config.json"
 TITLES_CACHE_PATH = Path.home() / ".config" / "agy-export" / "titles.json"
 CLAUDE_HOOKS_PATH = Path.home() / ".config" / "agy-export" / "claude-hooks.json"
 AGY_LS_CACHE_PATH = Path.home() / ".config" / "agy-export" / "agy-ls.json"
+AGY_REMOTE_URL_PATH = Path.home() / ".config" / "agy-export" / "agy-remote-base.txt"
+GROUPS_PATH = Path.home() / ".config" / "agy-export" / "groups.json"
+GEMINI_REPORT_PATH = Path.home() / ".config" / "agy-export" / "gemini-web.json"
 _DASHBOARD_LOCK = threading.Lock()
 SUMMARIES_DB = GEMINI_DIR / "antigravity" / "conversation_summaries.db"
 BRAIN_ROOTS = [
@@ -1034,12 +1037,69 @@ def _extract_claude_session_preview(jsonl_path: Path) -> str:
     return ""
 
 
+def _load_agy_remote_base() -> str:
+    try:
+        if AGY_REMOTE_URL_PATH.is_file():
+            val = AGY_REMOTE_URL_PATH.read_text(encoding="utf-8").strip()
+            if val.startswith("https://antigravity.google.com/r/") and len(val) > len("https://antigravity.google.com/r/"):
+                return val.rstrip("/")
+    except Exception:
+        pass
+    return ""
+
+
+def _save_agy_remote_base(url: str) -> None:
+    val = str(url or "").strip().split("?", 1)[0].rstrip("/")
+    if not val.startswith("https://antigravity.google.com/r/") or len(val) <= len("https://antigravity.google.com/r/"):
+        return
+    with _DASHBOARD_LOCK:
+        AGY_REMOTE_URL_PATH.parent.mkdir(parents=True, exist_ok=True)
+        AGY_REMOTE_URL_PATH.write_text(val, encoding="utf-8")
+
+
+def _agy_conversation_url(cid: str) -> str:
+    base = _load_agy_remote_base()
+    if base:
+        return f"{base}?p=c/{urllib.parse.quote(cid, safe='')}"
+    return "https://antigravity.google.com/"
+
+
+def _load_claude_live_sessions() -> Dict[str, Dict[str, Any]]:
+    live: Dict[str, Dict[str, Any]] = {}
+    for cfg_dir in sorted(Path.home().glob(".claude*")):
+        sess_dir = cfg_dir / "sessions"
+        if not sess_dir.is_dir():
+            continue
+        account = "default" if cfg_dir.name == ".claude" else cfg_dir.name[len(".claude-"):]
+        for sf in sess_dir.glob("*.json"):
+            try:
+                data = json.loads(sf.read_text(encoding="utf-8"))
+                sid = str(data.get("sessionId") or "").strip()
+                if not sid:
+                    continue
+                bridge_id = str(data.get("bridgeSessionId") or "").strip()
+                updated_ms = float(data.get("updatedAt") or 0)
+                live[sid] = {
+                    "account": account,
+                    "bridge_id": bridge_id,
+                    "remote_url": f"https://claude.ai/code/{bridge_id}" if bridge_id else "",
+                    "status": str(data.get("status") or ""),
+                    "name": str(data.get("name") or ""),
+                    "cwd": str(data.get("cwd") or ""),
+                    "updated_epoch": updated_ms / 1000.0 if updated_ms > 1e11 else updated_ms,
+                }
+            except Exception:
+                continue
+    return live
+
+
 def discover_claude_sessions(tmux_panes: List[Dict[str, Any]], limit: int = 24) -> List[Dict[str, Any]]:
     with _DASHBOARD_LOCK:
         hooks_data = _read_json_file(CLAUDE_HOOKS_PATH, {})
     if not isinstance(hooks_data, dict):
         hooks_data = {}
 
+    live_map = _load_claude_live_sessions()
     tmux_by_cwd: Dict[str, List[Dict[str, Any]]] = {}
     for pane in tmux_panes:
         tmux_by_cwd.setdefault(pane.get("cwd") or "", []).append(pane)
@@ -1067,8 +1127,17 @@ def discover_claude_sessions(tmux_panes: List[Dict[str, Any]], limit: int = 24) 
         for mtime, jf, proj_name in candidates[:limit]:
             sid = jf.stem
             hook = hooks_data.get(sid) or {}
-            cwd = str(hook.get("cwd") or _decode_claude_project_dir(proj_name))
-            status = str(hook.get("status") or ("running" if (datetime.now(timezone.utc).timestamp() - mtime) < 45 else "idle"))
+            live = live_map.get(sid) or {}
+            cwd = str(hook.get("cwd") or live.get("cwd") or _decode_claude_project_dir(proj_name))
+            hook_ts = float(hook.get("updated_epoch") or 0)
+            live_ts = float(live.get("updated_epoch") or 0)
+            best_ts = max(mtime, hook_ts, live_ts)
+            if hook_ts >= live_ts and hook.get("status"):
+                status = str(hook["status"])
+            elif live.get("status"):
+                status = str(live["status"])
+            else:
+                status = "running" if (datetime.now(timezone.utc).timestamp() - mtime) < 45 else "idle"
             panes = tmux_by_cwd.get(cwd, [])
             sessions_by_id[sid] = {
                 "id": sid,
@@ -1078,8 +1147,9 @@ def discover_claude_sessions(tmux_panes: List[Dict[str, Any]], limit: int = 24) 
                 "status": status,
                 "event": str(hook.get("event") or ""),
                 "preview": _extract_claude_session_preview(jf),
-                "updated_at": _epoch_to_utc8(max(mtime, float(hook.get("updated_epoch") or 0))),
-                "sort_ts": max(mtime, float(hook.get("updated_epoch") or 0)),
+                "remote_url": str(live.get("remote_url") or ""),
+                "updated_at": _epoch_to_utc8(best_ts),
+                "sort_ts": best_ts,
                 "tmux_session": panes[0]["session"] if panes else "",
             }
 
@@ -1090,7 +1160,8 @@ def discover_claude_sessions(tmux_panes: List[Dict[str, Any]], limit: int = 24) 
         sid = str(hook.get("session_id") or key)
         if sid in sessions_by_id:
             continue
-        cwd = str(hook.get("cwd") or "")
+        live = live_map.get(sid) or {}
+        cwd = str(hook.get("cwd") or live.get("cwd") or "")
         panes = tmux_by_cwd.get(cwd, [])
         sessions_by_id[sid] = {
             "id": sid,
@@ -1100,6 +1171,7 @@ def discover_claude_sessions(tmux_panes: List[Dict[str, Any]], limit: int = 24) 
             "status": str(hook.get("status") or "idle"),
             "event": str(hook.get("event") or ""),
             "preview": str(hook.get("message") or ""),
+            "remote_url": str(live.get("remote_url") or ""),
             "updated_at": str(hook.get("updated_at") or ""),
             "sort_ts": float(hook.get("updated_epoch") or 0),
             "tmux_session": panes[0]["session"] if panes else "",
@@ -1110,7 +1182,262 @@ def discover_claude_sessions(tmux_panes: List[Dict[str, Any]], limit: int = 24) 
     return items[:limit]
 
 
+def load_groups() -> Dict[str, Any]:
+    with _DASHBOARD_LOCK:
+        data = _read_json_file(GROUPS_PATH, {})
+    if not isinstance(data, dict):
+        data = {}
+    groups = [str(g) for g in (data.get("groups") or []) if str(g).strip()]
+    assignments = data.get("assignments") or {}
+    if not isinstance(assignments, dict):
+        assignments = {}
+    return {"groups": groups, "assignments": {str(k): str(v) for k, v in assignments.items() if str(v).strip()}}
+
+
+def update_groups(payload: Dict[str, Any]) -> Dict[str, Any]:
+    action = str(payload.get("action") or "").strip()
+    with _DASHBOARD_LOCK:
+        data = _read_json_file(GROUPS_PATH, {})
+        if not isinstance(data, dict):
+            data = {}
+        groups: List[str] = [str(g) for g in (data.get("groups") or []) if str(g).strip()]
+        assignments: Dict[str, str] = {
+            str(k): str(v)
+            for k, v in (data.get("assignments") or {}).items()
+            if isinstance(data.get("assignments"), dict) and str(v).strip()
+        }
+
+        if action == "create_group":
+            name = str(payload.get("name") or "").strip()[:60]
+            if name and name not in groups:
+                groups.append(name)
+        elif action == "delete_group":
+            name = str(payload.get("name") or "").strip()
+            groups = [g for g in groups if g != name]
+            assignments = {k: v for k, v in assignments.items() if v != name}
+        elif action == "assign":
+            key = str(payload.get("key") or "").strip()
+            grp = str(payload.get("group") or "").strip()[:60]
+            if key:
+                if grp:
+                    if grp not in groups:
+                        groups.append(grp)
+                    assignments[key] = grp
+                else:
+                    assignments.pop(key, None)
+
+        out = {"groups": groups, "assignments": assignments}
+        _write_json_file(GROUPS_PATH, out)
+    return out
+
+
+def update_gemini_report(payload: Dict[str, Any]) -> Dict[str, Any]:
+    now_iso = datetime.now(TZ_UTC8).strftime("%Y-%m-%d %H:%M:%S")
+    now_epoch = datetime.now(timezone.utc).timestamp()
+    active_id = str(payload.get("active_id") or "").strip()
+    active_title = str(payload.get("active_title") or "").strip()
+    active_url = str(payload.get("active_url") or "").strip()
+    is_streaming = bool(payload.get("is_streaming"))
+    snippet = str(payload.get("snippet") or "").strip()[:4000]
+    sidebar = payload.get("items") or []
+
+    with _DASHBOARD_LOCK:
+        existing = _read_json_file(GEMINI_REPORT_PATH, {})
+        if not isinstance(existing, dict):
+            existing = {}
+        items_map: Dict[str, Dict[str, Any]] = existing.get("items") or {}
+        if not isinstance(items_map, dict):
+            items_map = {}
+
+        if isinstance(sidebar, list):
+            for idx, entry in enumerate(sidebar[:30]):
+                if not isinstance(entry, dict):
+                    continue
+                cid = str(entry.get("id") or "").strip()
+                url = str(entry.get("url") or "").strip()
+                title = str(entry.get("title") or "").strip()
+                if not cid:
+                    continue
+                prev = items_map.get(cid) or {}
+                items_map[cid] = {
+                    "id": cid,
+                    "title": title or prev.get("title") or cid,
+                    "url": url or prev.get("url") or f"https://gemini.google.com/app/{cid}",
+                    "status": "idle",
+                    "snippet": prev.get("snippet") or "",
+                    "updated_at": prev.get("updated_at") or now_iso,
+                    "sort_ts": prev.get("sort_ts") or (now_epoch - idx * 0.001),
+                }
+
+        if active_id:
+            prev = items_map.get(active_id) or {}
+            items_map[active_id] = {
+                "id": active_id,
+                "title": active_title or prev.get("title") or active_id,
+                "url": active_url or prev.get("url") or f"https://gemini.google.com/app/{active_id}",
+                "status": "running" if is_streaming else "idle",
+                "snippet": snippet or prev.get("snippet") or "",
+                "updated_at": now_iso,
+                "sort_ts": now_epoch,
+            }
+
+        # Keep most recent 40 items
+        sorted_items = sorted(
+            items_map.items(),
+            key=lambda kv: float(kv[1].get("sort_ts") or 0),
+            reverse=True,
+        )[:40]
+        saved = {"updated_at": now_iso, "items": dict(sorted_items)}
+        _write_json_file(GEMINI_REPORT_PATH, saved)
+    return saved
+
+
+def discover_gemini_items() -> List[Dict[str, Any]]:
+    with _DASHBOARD_LOCK:
+        data = _read_json_file(GEMINI_REPORT_PATH, {})
+    items_map = data.get("items") if isinstance(data, dict) else {}
+    if not isinstance(items_map, dict):
+        return []
+    now_epoch = datetime.now(timezone.utc).timestamp()
+    items: List[Dict[str, Any]] = []
+    for item in items_map.values():
+        if not isinstance(item, dict):
+            continue
+        copy_item = dict(item)
+        # If streaming status is older than 90s without heartbeat, decay to idle
+        if copy_item.get("status") == "running" and (now_epoch - float(copy_item.get("sort_ts") or 0)) > 90:
+            copy_item["status"] = "idle"
+        items.append(copy_item)
+    items.sort(key=lambda x: float(x.get("sort_ts") or 0), reverse=True)
+    return items
+
+
+def _render_reader_html(title: str, subtitle: str, body_html: str) -> str:
+    return f"""<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>{html.escape(title)}</title>
+<style>
+  :root {{ color-scheme: light dark; --bg: #0f172a; --card: #1e293b; --border: #334155; --text: #e2e8f0; --muted: #94a3b8; --accent: #38bdf8; }}
+  @media (prefers-color-scheme: light) {{
+    :root {{ --bg: #f8fafc; --card: #ffffff; --border: #cbd5e1; --text: #0f172a; --muted: #64748b; --accent: #0284c7; }}
+  }}
+  body {{ margin: 0; padding: 14px; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: var(--bg); color: var(--text); line-height: 1.55; font-size: 14px; }}
+  .head {{ padding-bottom: 10px; margin-bottom: 12px; border-bottom: 1px solid var(--border); }}
+  .head h2 {{ margin: 0 0 4px; font-size: 16px; }}
+  .head .sub {{ font-size: 12px; color: var(--muted); word-break: break-all; }}
+  .turn {{ background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; margin-bottom: 10px; }}
+  .turn.user {{ border-left: 3px solid var(--accent); }}
+  .role {{ font-size: 11px; font-weight: 700; color: var(--muted); text-transform: uppercase; margin-bottom: 4px; }}
+  pre {{ margin: 0; white-space: pre-wrap; word-break: break-word; font-family: inherit; }}
+  a.btn {{ display: inline-block; margin-top: 8px; padding: 7px 12px; border-radius: 8px; background: var(--accent); color: #fff; text-decoration: none; font-weight: 600; font-size: 13px; }}
+</style>
+</head>
+<body>
+<div class="head"><h2>{html.escape(title)}</h2><div class="sub">{html.escape(subtitle)}</div></div>
+{body_html}
+</body>
+</html>"""
+
+
+def render_claude_reader_html(account: str, session_id: str) -> Optional[str]:
+    if not re.match(r"^[A-Za-z0-9_.-]+$", account) or not re.match(r"^[A-Za-z0-9_.-]+$", session_id):
+        return None
+    cfg_dir = Path.home() / (".claude" if account == "default" else f".claude-{account}")
+    projects_dir = cfg_dir / "projects"
+    if not projects_dir.is_dir():
+        return None
+    target: Optional[Path] = None
+    for jf in projects_dir.glob(f"*/{session_id}.jsonl"):
+        target = jf
+        break
+    if not target or not target.is_file():
+        return None
+
+    turns_html: List[str] = []
+    try:
+        with target.open("r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                t = obj.get("type")
+                if t not in ("user", "assistant"):
+                    continue
+                msg = obj.get("message") or {}
+                content = msg.get("content")
+                parts: List[str] = []
+                if isinstance(content, str):
+                    parts.append(content)
+                elif isinstance(content, list):
+                    for blk in content:
+                        if not isinstance(blk, dict):
+                            continue
+                        bt = blk.get("type")
+                        if bt == "text" and blk.get("text"):
+                            parts.append(str(blk["text"]))
+                        elif bt == "tool_use":
+                            parts.append(f"[Tool: {blk.get('name', 'tool')}]")
+                text = "\n".join(p.strip() for p in parts if p and p.strip())
+                if not text:
+                    continue
+                role_label = "User" if t == "user" else "Claude"
+                cls = "user" if t == "user" else "assistant"
+                turns_html.append(
+                    f'<div class="turn {cls}"><div class="role">{role_label}</div><pre>{html.escape(text[:6000])}</pre></div>'
+                )
+    except Exception as exc:
+        turns_html.append(f'<div class="turn"><pre>讀取失敗：{html.escape(str(exc))}</pre></div>')
+
+    if not turns_html:
+        turns_html.append('<div class="turn"><pre>(尚無可顯示的文字訊息)</pre></div>')
+    return _render_reader_html(
+        f"Claude ({account})",
+        f"Session: {session_id} · {target.parent.name}",
+        "".join(turns_html[-40:]),
+    )
+
+
+def render_agy_reader_html(cid: str, archive_dir: Optional[Path]) -> Optional[str]:
+    try:
+        info = resolve_conversation(discover_conversations(), cid)
+        vault_root = resolve_vault_root(archive_dir=archive_dir, workspace_uris=info.workspace_uris)
+        md = render_markdown(info, title_override="", vault_root=vault_root)
+    except Exception:
+        return None
+    title = resolve_title(info, "")
+    conv_url = _agy_conversation_url(cid)
+    return _render_reader_html(
+        title,
+        f"Antigravity ({info.source}) · {cid}",
+        f'<div class="turn"><a class="btn" href="{html.escape(conv_url)}" target="_blank" rel="noopener">↗ 開啟 Antigravity Remote</a></div>'
+        f'<div class="turn"><pre>{html.escape(md)}</pre></div>',
+    )
+
+
+def render_gemini_reader_html(chat_id: str) -> Optional[str]:
+    for item in discover_gemini_items():
+        if item.get("id") == chat_id:
+            snippet = str(item.get("snippet") or "").strip()
+            url = str(item.get("url") or f"https://gemini.google.com/app/{chat_id}")
+            body = (
+                f'<div class="turn"><div class="role">最新回報摘要</div>'
+                f'<pre>{html.escape(snippet or "（此對話尚未在開啟的分頁中擷取到文字摘要）")}</pre>'
+                f'<a class="btn" href="{html.escape(url)}" target="_blank" rel="noopener">↗ 開啟 Gemini 網頁</a></div>'
+            )
+            return _render_reader_html(str(item.get("title") or chat_id), url, body)
+    return None
+
+
 def build_dashboard_payload() -> Dict[str, Any]:
+    groups_data = load_groups()
+    assignments = groups_data["assignments"]
     ls_connected, live_states = fetch_agy_live_states()
     agy_items: List[Dict[str, Any]] = []
     for c in discover_conversations()[:24]:
@@ -1126,9 +1453,12 @@ def build_dashboard_payload() -> Dict[str, Any]:
             status = "idle"
         title = resolve_title(c, live.get("title") or "")
         updated = _iso_to_utc8(live.get("updateTime") or c.last_modified_time)
+        item_key = f"agy:{c.conversation_id}"
         agy_items.append(
             {
                 "id": c.conversation_id,
+                "key": item_key,
+                "group": assignments.get(item_key, ""),
                 "title": title,
                 "preview": (live.get("summary") or c.preview or "")[:140],
                 "source": c.source or "antigravity",
@@ -1136,20 +1466,38 @@ def build_dashboard_payload() -> Dict[str, Any]:
                 "run_state": run_state or "UNKNOWN",
                 "tags": live.get("tags") or [],
                 "group_id": live.get("groupId") or "",
+                "url": _agy_conversation_url(c.conversation_id),
                 "updated_at": updated,
                 "step_count": c.step_count,
             }
         )
 
     tmux_panes = list_tmux_panes()
+    for p in tmux_panes:
+        tkey = f"tmux:{p['session']}"
+        p["key"] = tkey
+        p["group"] = assignments.get(tkey, "")
+
     claude_items = discover_claude_sessions(tmux_panes)
+    for ci in claude_items:
+        ckey = f"claude:{ci['id']}"
+        ci["key"] = ckey
+        ci["group"] = assignments.get(ckey, "")
+
+    gemini_items = discover_gemini_items()
+    for gi in gemini_items:
+        gkey = f"gemini:{gi['id']}"
+        gi["key"] = gkey
+        gi["group"] = assignments.get(gkey, "")
 
     return {
         "generated_at": datetime.now(TZ_UTC8).strftime("%Y-%m-%d %H:%M:%S"),
         "ls_connected": ls_connected,
         "tmux_available": _find_tmux_bin() is not None,
+        "groups": groups_data["groups"],
         "antigravity": agy_items,
         "claude": claude_items,
+        "gemini": gemini_items,
         "tmux": tmux_panes,
     }
 
@@ -1362,7 +1710,7 @@ USERSCRIPT_JS = r"""
 // ==UserScript==
 // @name         Agy Remote Local Markdown Exporter
 // @namespace    http://127.0.0.1:18765/
-// @version      1.0.10
+// @version      1.0.11
 // @updateURL    http://127.0.0.1:18765/agy-remote-export.user.js
 // @downloadURL  http://127.0.0.1:18765/agy-remote-export.user.js
 // @description  Add Download .md buttons above #antigravity.agentSidePanelInputBox (including split panes & archived chats) on Antigravity Remote that export from local agy-export server.
@@ -1463,6 +1811,9 @@ USERSCRIPT_JS = r"""
       const qs = new URLSearchParams();
       const title = resolveTitleForPane(paneTitle);
       if (title) qs.set("title", title);
+      if (window.location.pathname.startsWith("/r/")) {
+        qs.set("remote_base", `${window.location.origin}${window.location.pathname}`);
+      }
       GM_xmlhttpRequest({
         method: "GET",
         url: `${LOCAL_BASE}/api/status/${encodeURIComponent(cid)}?${qs.toString()}`,
@@ -1933,6 +2284,8 @@ DASHBOARD_HTML = """<!doctype html>
   .card.status-waiting { border-left: 4px solid var(--wait-fg); }
   .card.status-idle { border-left: 4px solid var(--idle-fg); }
   .card-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
+  .card-title-wrap { display: flex; align-items: flex-start; gap: 7px; min-width: 0; }
+  .kind-icon { width: 18px; height: 18px; flex-shrink: 0; margin-top: 1px; display: inline-flex; align-items: center; justify-content: center; border-radius: 5px; }
   .card-title { font-weight: 600; font-size: 14px; line-height: 1.35; word-break: break-word; }
   .badge { font-size: 11px; font-weight: 600; padding: 2px 7px; border-radius: 999px; white-space: nowrap; }
   .badge.running { background: var(--run-bg); color: var(--run-fg); }
@@ -1960,15 +2313,26 @@ DASHBOARD_HTML = """<!doctype html>
     <h1><span>📊</span> Unified Agent Dashboard</h1>
     <div class="pills" id="summary-pills"></div>
     <div class="pills">
+      <button id="btn-new-group">+ 新分組</button>
       <button id="btn-refresh">🔄 刷新</button>
       <label style="font-size:12px;display:flex;align-items:center;gap:4px;cursor:pointer;">
         <input type="checkbox" id="opt-auto" checked /> 5s 自動更新
       </label>
+      <a class="btn" href="/gemini-monitor.user.js" target="_blank" title="安裝 Gemini 網頁監控油猴子腳本">🧩 Gemini 腳本</a>
       <a class="btn" href="/">📄 匯出器</a>
     </div>
   </div>
   <div class="controls">
-    <input id="q" type="search" placeholder="搜尋對話標題、專案、ID、tmux..." />
+    <input id="q" type="search" placeholder="搜尋對話標題、專案、ID、分組、tmux..." />
+    <select id="f-view">
+      <option value="group">依分組檢視</option>
+      <option value="source">依工具檢視</option>
+    </select>
+    <select id="f-sort">
+      <option value="priority">狀態優先 (待確認→執行中→最新)</option>
+      <option value="recent">最新更新時間</option>
+      <option value="title">標題排序</option>
+    </select>
     <select id="f-status">
       <option value="all">全部狀態</option>
       <option value="running">執行中</option>
@@ -1981,6 +2345,7 @@ DASHBOARD_HTML = """<!doctype html>
       <option value="claude">Claude Code (全部)</option>
       <option value="claude:default">Claude (default)</option>
       <option value="claude:ghsr">Claude (ghsr)</option>
+      <option value="gemini">Gemini 網頁</option>
       <option value="tmux">tmux panes</option>
     </select>
   </div>
@@ -1988,26 +2353,34 @@ DASHBOARD_HTML = """<!doctype html>
 <main id="content"><div class="empty">載入中...</div></main>
 <dialog id="dlg">
   <div class="dlg-head">
-    <strong id="dlg-title">終端機預覽</strong>
+    <strong id="dlg-title">預覽</strong>
     <div style="display:flex;gap:8px;">
       <button id="dlg-reload">🔄</button>
       <button id="dlg-close">關閉</button>
     </div>
   </div>
-  <div class="dlg-body"><pre class="term" id="dlg-pre"></pre></div>
+  <div class="dlg-body" style="padding:0;display:flex;flex-direction:column;height:75vh;">
+    <iframe id="dlg-frame" style="display:none;width:100%;height:100%;border:0;background:transparent;"></iframe>
+    <pre class="term" id="dlg-pre" style="display:none;padding:12px 14px;overflow:auto;height:100%;"></pre>
+  </div>
 </dialog>
 <script>
 const elContent = document.getElementById("content");
 const elPills = document.getElementById("summary-pills");
 const elQ = document.getElementById("q");
+const elView = document.getElementById("f-view");
+const elSort = document.getElementById("f-sort");
 const elStatus = document.getElementById("f-status");
 const elSource = document.getElementById("f-source");
 const elAuto = document.getElementById("opt-auto");
 const dlg = document.getElementById("dlg");
 const dlgTitle = document.getElementById("dlg-title");
 const dlgPre = document.getElementById("dlg-pre");
+const dlgFrame = document.getElementById("dlg-frame");
 let lastData = null;
+let modalMode = "";
 let currentTmuxTarget = "";
+let currentFrameUrl = "";
 
 function esc(s) {
   return String(s || "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
@@ -2020,37 +2393,85 @@ function statusLabel(st) {
   return "閒置";
 }
 
+function kindIconHtml(kind) {
+  if (kind === "claude") {
+    return `<span class="kind-icon" title="Claude Code" style="background:rgba(217,119,87,0.18);color:#d97757;"><svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2l1.8 6.2L20 6.8l-4.2 5.2L21 15l-6.4.8L16 22l-4-4.8L8 22l1.4-6.2L3 15l5.2-3L4 6.8l6.2 1.4z"/></svg></span>`;
+  }
+  if (kind === "gemini") {
+    return `<span class="kind-icon" title="Gemini" style="background:rgba(96,165,250,0.18);color:#60a5fa;"><svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2c.6 5.2 4.8 9.4 10 10-5.2.6-9.4 4.8-10 10-.6-5.2-4.8-9.4-10-10 5.2-.6 9.4-4.8 10-10z"/></svg></span>`;
+  }
+  if (kind === "agy") {
+    return `<span class="kind-icon" title="Antigravity" style="background:rgba(56,189,248,0.18);color:#38bdf8;"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 16-7-4-7 4 7-16z"/></svg></span>`;
+  }
+  return `<span class="kind-icon" title="tmux" style="background:rgba(74,222,128,0.16);color:#4ade80;"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg></span>`;
+}
+
+function groupOptionsHtml(currentGroup) {
+  const groups = (lastData && lastData.groups) || [];
+  let opts = `<option value="">未分組</option>`;
+  groups.forEach(g => {
+    opts += `<option value="${esc(g)}"${g === currentGroup ? " selected" : ""}>📁 ${esc(g)}</option>`;
+  });
+  opts += `<option value="__new__">+ 新增分組...</option>`;
+  return opts;
+}
+
 function renderCard(item, kind) {
   const st = item.status || "idle";
   const badge = `<span class="badge ${esc(st)}">${statusLabel(st)}</span>`;
   let tagsHtml = "";
+  let viewUrl = "";
   if (kind === "agy") {
     tagsHtml += `<span class="tag">${esc(item.source || "antigravity")}</span>`;
     (item.tags || []).forEach(t => { tagsHtml += `<span class="tag">#${esc(t)}</span>`; });
+    viewUrl = `/view/agy/${encodeURIComponent(item.id)}`;
   } else if (kind === "claude") {
     tagsHtml += `<span class="tag">Claude: ${esc(item.account)}</span>`;
     if (item.tmux_session) tagsHtml += `<span class="tag">tmux: ${esc(item.tmux_session)}</span>`;
+    if (item.remote_url) tagsHtml += `<span class="tag">Remote</span>`;
+    viewUrl = `/view/claude/${encodeURIComponent(item.account)}/${encodeURIComponent(item.id)}`;
+  } else if (kind === "gemini") {
+    tagsHtml += `<span class="tag">Gemini 網頁</span>`;
+    viewUrl = `/view/gemini/${encodeURIComponent(item.id)}`;
   } else if (kind === "tmux") {
     tagsHtml += `<span class="tag">tmux: ${esc(item.session)}</span><span class="tag">${esc(item.command)}</span>`;
   }
 
   let actionsHtml = "";
+  if (viewUrl) {
+    actionsHtml += `<button data-view="${esc(viewUrl)}" data-label="${esc(item.title || item.project || item.id)}">📖 開啟對話</button>`;
+  }
   if (kind === "agy") {
-    actionsHtml += `<a class="btn" href="/api/export/${encodeURIComponent(item.id)}" target="_blank">檢視 Markdown</a>`;
+    const agyUrl = item.url || "https://antigravity.google.com/";
+    const agyDirect = agyUrl.includes("?p=c/");
+    actionsHtml += `<a class="btn" href="${esc(agyUrl)}" target="_blank" rel="noopener">${agyDirect ? "↗ Antigravity" : "❌ ↗ Antigravity"}</a>`;
+  }
+  if (kind === "claude") {
+    const claudeUrl = item.remote_url || "https://claude.ai/code";
+    const claudeLbl = item.remote_url ? "↗ Remote 網頁" : "❌ ↗ Claude Code";
+    actionsHtml += `<a class="btn" href="${esc(claudeUrl)}" target="_blank" rel="noopener">${claudeLbl}</a>`;
+  }
+  if (kind === "gemini") {
+    const gemUrl = item.url || "";
+    const gemDirect = gemUrl.includes("/app/");
+    actionsHtml += `<a class="btn" href="${esc(gemUrl || "https://gemini.google.com/")}" target="_blank" rel="noopener">${gemDirect ? "↗ Gemini" : "❌ ↗ Gemini"}</a>`;
   }
   const tmuxTarget = kind === "tmux" ? item.pane_id : (item.tmux_session || "");
   if (tmuxTarget) {
-    actionsHtml += `<button data-tmux="${esc(tmuxTarget)}" data-label="${esc(item.title || item.project || item.session)}">📺 終端機畫面</button>`;
+    actionsHtml += `<button data-tmux="${esc(tmuxTarget)}" data-label="${esc(item.title || item.project || item.session)}">📺 終端機</button>`;
+  }
+  if (item.key) {
+    actionsHtml += `<select class="grp-select" data-key="${esc(item.key)}" style="font-size:12px;padding:4px 6px;">${groupOptionsHtml(item.group || "")}</select>`;
   }
 
-  const title = kind === "agy" ? item.title : (kind === "claude" ? (item.project || item.id) : `${item.session} (${item.pane_id})`);
-  const sub = kind === "tmux" ? item.cwd : (item.preview || item.cwd || "");
+  const title = (kind === "agy" || kind === "gemini") ? item.title : (kind === "claude" ? (item.project || item.id) : `${item.session} (${item.pane_id})`);
+  const sub = kind === "tmux" ? item.cwd : (item.snippet || item.preview || item.cwd || "");
   const timeStr = item.updated_at ? `<span>${esc(item.updated_at)}</span>` : "";
 
   return `
     <div class="card status-${esc(st)}">
       <div class="card-head">
-        <div class="card-title">${esc(title)}</div>
+        <div class="card-title-wrap">${kindIconHtml(kind)}<div class="card-title">${esc(title)}</div></div>
         ${badge}
       </div>
       <div class="meta">${tagsHtml}${timeStr}</div>
@@ -2064,13 +2485,15 @@ function render() {
   const q = elQ.value.trim().toLowerCase();
   const fs = elStatus.value;
   const fsrc = elSource.value;
+  const viewMode = elView.value;
 
   const allAgy = (lastData.antigravity || []).map(x => ({...x, _kind: "agy", _srcKey: "antigravity"}));
   const allClaude = (lastData.claude || []).map(x => ({...x, _kind: "claude", _srcKey: `claude:${x.account}`}));
+  const allGemini = (lastData.gemini || []).map(x => ({...x, _kind: "gemini", _srcKey: "gemini"}));
   const allTmux = (lastData.tmux || []).map(x => ({...x, _kind: "tmux", _srcKey: "tmux", status: "running"}));
 
   const counts = { running: 0, waiting: 0, idle: 0 };
-  [...allAgy, ...allClaude].forEach(x => {
+  [...allAgy, ...allClaude, ...allGemini].forEach(x => {
     const s = x.status || "idle";
     if (counts[s] !== undefined) counts[s] += 1;
   });
@@ -2092,29 +2515,78 @@ function render() {
       return false;
     }
     if (q) {
-      const hay = [x.title, x.project, x.id, x.preview, x.cwd, x.session, x.tmux_session, x.account].join(" ").toLowerCase();
+      const hay = [x.title, x.project, x.id, x.preview, x.snippet, x.cwd, x.session, x.tmux_session, x.account, x.group].join(" ").toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
   }
 
-  let html = "";
-  const claudeShown = allClaude.filter(matchItem);
-  const agyShown = allAgy.filter(matchItem);
-  const tmuxShown = fsrc === "tmux" || fsrc === "all" ? allTmux.filter(matchItem) : [];
+  function sortItems(arr) {
+    const mode = elSort.value;
+    const weight = { waiting: 0, running: 1, idle: 2, ended: 3 };
+    return [...arr].sort((a, b) => {
+      if (mode === "priority") {
+        const wa = weight[a.status || "idle"] ?? 2;
+        const wb = weight[b.status || "idle"] ?? 2;
+        if (wa !== wb) return wa - wb;
+      }
+      if (mode === "title") {
+        const ta = String(a.title || a.project || a.session || a.id || "").toLowerCase();
+        const tb = String(b.title || b.project || b.session || b.id || "").toLowerCase();
+        return ta.localeCompare(tb);
+      }
+      const ua = String(a.updated_at || "");
+      const ub = String(b.updated_at || "");
+      return ub.localeCompare(ua);
+    });
+  }
 
-  if (claudeShown.length) {
-    html += `<div class="section-title">Claude Code 雙帳號 (${claudeShown.length})</div><div class="grid">` +
-      claudeShown.map(x => renderCard(x, "claude")).join("") + `</div>`;
+  let html = "";
+  const claudeShown = sortItems(allClaude.filter(matchItem));
+  const agyShown = sortItems(allAgy.filter(matchItem));
+  const geminiShown = sortItems(allGemini.filter(matchItem));
+  const tmuxShown = sortItems((fsrc === "tmux" || fsrc === "all") ? allTmux.filter(matchItem) : []);
+
+  if (viewMode === "group") {
+    const byGroup = new Map();
+    ((lastData && lastData.groups) || []).forEach(g => byGroup.set(g, []));
+    const ungrouped = [];
+    sortItems([...claudeShown, ...agyShown, ...geminiShown, ...tmuxShown]).forEach(item => {
+      if (item.group) {
+        if (!byGroup.has(item.group)) byGroup.set(item.group, []);
+        byGroup.get(item.group).push(item);
+      } else {
+        ungrouped.push(item);
+      }
+    });
+    byGroup.forEach((items, gName) => {
+      if (!items.length) return;
+      html += `<div class="section-title">📁 ${esc(gName)} (${items.length})</div><div class="grid">` +
+        items.map(x => renderCard(x, x._kind)).join("") + `</div>`;
+    });
+    if (ungrouped.length) {
+      html += `<div class="section-title">未分組 (${ungrouped.length})</div><div class="grid">` +
+        ungrouped.map(x => renderCard(x, x._kind)).join("") + `</div>`;
+    }
+  } else {
+    if (claudeShown.length) {
+      html += `<div class="section-title">Claude Code 雙帳號 (${claudeShown.length})</div><div class="grid">` +
+        claudeShown.map(x => renderCard(x, x._kind)).join("") + `</div>`;
+    }
+    if (geminiShown.length) {
+      html += `<div class="section-title">Gemini 網頁 (${geminiShown.length})</div><div class="grid">` +
+        geminiShown.map(x => renderCard(x, "gemini")).join("") + `</div>`;
+    }
+    if (agyShown.length) {
+      html += `<div class="section-title">Antigravity (${agyShown.length})</div><div class="grid">` +
+        agyShown.map(x => renderCard(x, "agy")).join("") + `</div>`;
+    }
+    if (tmuxShown.length) {
+      html += `<div class="section-title">tmux Panes (${tmuxShown.length})</div><div class="grid">` +
+        tmuxShown.map(x => renderCard(x, "tmux")).join("") + `</div>`;
+    }
   }
-  if (agyShown.length) {
-    html += `<div class="section-title">Antigravity (${agyShown.length})</div><div class="grid">` +
-      agyShown.map(x => renderCard(x, "agy")).join("") + `</div>`;
-  }
-  if (tmuxShown.length) {
-    html += `<div class="section-title">tmux Panes (${tmuxShown.length})</div><div class="grid">` +
-      tmuxShown.map(x => renderCard(x, "tmux")).join("") + `</div>`;
-  }
+
   if (!html) {
     html = `<div class="empty">沒有符合篩選條件的對話或工作階段。</div>`;
   }
@@ -2122,6 +2594,24 @@ function render() {
 
   elContent.querySelectorAll("button[data-tmux]").forEach(btn => {
     btn.addEventListener("click", () => openTmuxModal(btn.dataset.tmux, btn.dataset.label));
+  });
+  elContent.querySelectorAll("button[data-view]").forEach(btn => {
+    btn.addEventListener("click", () => openFrameModal(btn.dataset.view, btn.dataset.label));
+  });
+  elContent.querySelectorAll("select.grp-select").forEach(sel => {
+    sel.addEventListener("change", async () => {
+      let grp = sel.value;
+      if (grp === "__new__") {
+        grp = (prompt("輸入新分組名稱：") || "").trim();
+        if (!grp) { render(); return; }
+      }
+      await fetch("/api/groups", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({action: "assign", key: sel.dataset.key, group: grp}),
+      });
+      await loadDashboard();
+    });
   });
 }
 
@@ -2135,29 +2625,60 @@ async function loadDashboard() {
   }
 }
 
-async function openTmuxModal(target, label) {
-  currentTmuxTarget = target;
-  dlgTitle.textContent = `tmux: ${label || target}`;
-  dlgPre.textContent = "載入中...";
+function openFrameModal(url, label) {
+  modalMode = "frame";
+  currentFrameUrl = url;
+  dlgTitle.textContent = label || "對話檢視";
+  dlgPre.style.display = "none";
+  dlgFrame.style.display = "block";
+  dlgFrame.src = url;
   if (!dlg.open) dlg.showModal();
-  await reloadTmuxModal();
 }
 
-async function reloadTmuxModal() {
-  if (!currentTmuxTarget) return;
-  try {
-    const res = await fetch(`/api/tmux/capture?session=${encodeURIComponent(currentTmuxTarget)}&lines=60`);
-    const data = await res.json();
-    dlgPre.textContent = data.ok ? (data.output || "(空白)") : (data.error || "無法讀取");
-  } catch (err) {
-    dlgPre.textContent = `錯誤：${err.message}`;
+async function openTmuxModal(target, label) {
+  modalMode = "tmux";
+  currentTmuxTarget = target;
+  dlgTitle.textContent = `tmux: ${label || target}`;
+  dlgFrame.style.display = "none";
+  dlgFrame.src = "about:blank";
+  dlgPre.style.display = "block";
+  dlgPre.textContent = "載入中...";
+  if (!dlg.open) dlg.showModal();
+  await reloadModal();
+}
+
+async function reloadModal() {
+  if (modalMode === "frame" && currentFrameUrl) {
+    dlgFrame.src = currentFrameUrl + (currentFrameUrl.includes("?") ? "&" : "?") + "_t=" + Date.now();
+    return;
+  }
+  if (modalMode === "tmux" && currentTmuxTarget) {
+    try {
+      const res = await fetch(`/api/tmux/capture?session=${encodeURIComponent(currentTmuxTarget)}&lines=60`);
+      const data = await res.json();
+      dlgPre.textContent = data.ok ? (data.output || "(空白)") : (data.error || "無法讀取");
+    } catch (err) {
+      dlgPre.textContent = `錯誤：${err.message}`;
+    }
   }
 }
 
+document.getElementById("btn-new-group").addEventListener("click", async () => {
+  const name = (prompt("輸入新分組名稱：") || "").trim();
+  if (!name) return;
+  await fetch("/api/groups", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({action: "create_group", name}),
+  });
+  await loadDashboard();
+});
 document.getElementById("btn-refresh").addEventListener("click", loadDashboard);
-document.getElementById("dlg-close").addEventListener("click", () => dlg.close());
-document.getElementById("dlg-reload").addEventListener("click", reloadTmuxModal);
+document.getElementById("dlg-close").addEventListener("click", () => { dlgFrame.src = "about:blank"; dlg.close(); });
+document.getElementById("dlg-reload").addEventListener("click", reloadModal);
 elQ.addEventListener("input", render);
+elView.addEventListener("change", render);
+elSort.addEventListener("change", render);
 elStatus.addEventListener("change", render);
 elSource.addEventListener("change", render);
 
@@ -2168,6 +2689,82 @@ setInterval(() => {
 </script>
 </body>
 </html>
+"""
+
+
+GEMINI_USERSCRIPT_JS = r"""
+// ==UserScript==
+// @name         Gemini Web Monitor (Unified Dashboard)
+// @namespace    https://github.com/Aiuanyu/AgyChat2MD
+// @version      1.0.0
+// @description  Sync Gemini Web conversation list and active streaming state to local Unified Dashboard
+// @match        https://gemini.google.com/*
+// @grant        GM_xmlhttpRequest
+// @connect      127.0.0.1
+// @run-at       document-idle
+// ==/UserScript==
+(function () {
+  "use strict";
+  const ENDPOINT = "http://127.0.0.1:18765/api/gemini/report";
+
+  function extractChatId(urlStr) {
+    const m = String(urlStr || "").match(/\/app\/([A-Za-z0-9_-]+)/);
+    return m ? m[1] : "";
+  }
+
+  function collectSidebar() {
+    const seen = new Set();
+    const out = [];
+    document.querySelectorAll('a[href*="/app/"]').forEach(a => {
+      const href = a.href || "";
+      const id = extractChatId(href);
+      if (!id || seen.has(id)) return;
+      seen.add(id);
+      const title = (a.textContent || "").replace(/\s+/g, " ").trim();
+      if (title) out.push({ id, title: title.slice(0, 120), url: href });
+    });
+    return out.slice(0, 25);
+  }
+
+  function isStreaming() {
+    const stopBtn = document.querySelector('button[aria-label*="Stop" i], button[aria-label*="停止" i]');
+    return Boolean(stopBtn && stopBtn.offsetParent !== null);
+  }
+
+  function collectSnippet() {
+    const blocks = document.querySelectorAll("user-query, model-response, [data-message-author-role]");
+    if (!blocks.length) return "";
+    const tail = Array.from(blocks).slice(-4);
+    return tail.map(el => (el.textContent || "").replace(/\s+/g, " ").trim().slice(0, 500)).filter(Boolean).join("\n---\n");
+  }
+
+  function sendReport() {
+    if (document.hidden) return;
+    const activeId = extractChatId(location.href);
+    const activeTitle = (document.title || "").replace(/\s*-\s*Gemini\s*$/i, "").trim();
+    const payload = {
+      active_id: activeId,
+      active_title: activeTitle,
+      active_url: location.href,
+      is_streaming: isStreaming(),
+      snippet: activeId ? collectSnippet() : "",
+      items: collectSidebar(),
+    };
+    GM_xmlhttpRequest({
+      method: "POST",
+      url: ENDPOINT,
+      headers: { "Content-Type": "application/json" },
+      data: JSON.stringify(payload),
+      timeout: 2500,
+    });
+  }
+
+  setTimeout(sendReport, 1500);
+  setInterval(sendReport, 8000);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) sendReport();
+  });
+})();
 """
 
 
@@ -2225,6 +2822,22 @@ def run_gui(port: int, open_browser: bool = True, archive_dir: Optional[Path] = 
                 self._send_json(200, {"ok": True})
                 return
 
+            if parsed.path == "/api/gemini/report":
+                if not isinstance(payload, dict):
+                    self._send_json(400, {"ok": False, "error": "JSON object required"})
+                    return
+                saved = update_gemini_report(payload)
+                self._send_json(200, {"ok": True, "count": len(saved.get("items") or {})})
+                return
+
+            if parsed.path == "/api/groups":
+                if not isinstance(payload, dict):
+                    self._send_json(400, {"ok": False, "error": "JSON object required"})
+                    return
+                out = update_groups(payload)
+                self._send_json(200, {"ok": True, **out})
+                return
+
             self._send_json(404, {"ok": False, "error": "Not found"})
 
         def do_GET(self) -> None:
@@ -2234,6 +2847,45 @@ def run_gui(port: int, open_browser: bool = True, archive_dir: Optional[Path] = 
                 self.send_response(200)
                 self._send_cors()
                 self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            if parsed.path == "/gemini-monitor.user.js":
+                js_body = GEMINI_USERSCRIPT_JS.lstrip("\n").replace("18765", str(actual_port))
+                body = js_body.encode("utf-8")
+                self.send_response(200)
+                self._send_cors()
+                self.send_header("Content-Type", "application/javascript; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            if parsed.path == "/api/groups":
+                self._send_json(200, load_groups())
+                return
+
+            if parsed.path.startswith("/view/"):
+                parts = [urllib.parse.unquote(p) for p in parsed.path.split("/") if p]
+                html_page: Optional[str] = None
+                if len(parts) == 3 and parts[1] == "agy":
+                    html_page = render_agy_reader_html(parts[2], archive_dir)
+                elif len(parts) == 4 and parts[1] == "claude":
+                    html_page = render_claude_reader_html(parts[2], parts[3])
+                elif len(parts) == 3 and parts[1] == "gemini":
+                    html_page = render_gemini_reader_html(parts[2])
+                if html_page is None:
+                    self.send_response(404)
+                    self._send_cors()
+                    self.end_headers()
+                    return
+                body = html_page.encode("utf-8")
+                self.send_response(200)
+                self._send_cors()
+                self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -2312,6 +2964,9 @@ def run_gui(port: int, open_browser: bool = True, archive_dir: Optional[Path] = 
                 cid = urllib.parse.unquote(parsed.path[len("/api/status/"):])
                 qs = urllib.parse.parse_qs(parsed.query)
                 title_override = qs.get("title", [""])[0].strip()
+                remote_base = qs.get("remote_base", [""])[0].strip()
+                if remote_base:
+                    _save_agy_remote_base(remote_base)
                 if title_override:
                     save_cached_title(cid, title_override)
                 try:
@@ -2336,6 +2991,9 @@ def run_gui(port: int, open_browser: bool = True, archive_dir: Optional[Path] = 
                 cid = urllib.parse.unquote(parsed.path[len("/api/export/"):])
                 qs = urllib.parse.parse_qs(parsed.query)
                 title_override = qs.get("title", [""])[0].strip()
+                remote_base = qs.get("remote_base", [""])[0].strip()
+                if remote_base:
+                    _save_agy_remote_base(remote_base)
                 if title_override:
                     save_cached_title(cid, title_override)
                 try:
