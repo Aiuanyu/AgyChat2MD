@@ -8,9 +8,13 @@ import html
 import json
 import os
 import re
+import shutil
 import sqlite3
+import subprocess
 import sys
+import threading
 import urllib.parse
+import urllib.request
 import webbrowser
 from dataclasses import dataclass, asdict
 from datetime import datetime, timedelta, timezone
@@ -21,6 +25,9 @@ from typing import Any, Callable, Dict, List, Optional
 GEMINI_DIR = Path.home() / ".gemini"
 CONFIG_PATH = Path.home() / ".config" / "agy-export" / "config.json"
 TITLES_CACHE_PATH = Path.home() / ".config" / "agy-export" / "titles.json"
+CLAUDE_HOOKS_PATH = Path.home() / ".config" / "agy-export" / "claude-hooks.json"
+AGY_LS_CACHE_PATH = Path.home() / ".config" / "agy-export" / "agy-ls.json"
+_DASHBOARD_LOCK = threading.Lock()
 SUMMARIES_DB = GEMINI_DIR / "antigravity" / "conversation_summaries.db"
 BRAIN_ROOTS = [
     GEMINI_DIR / "antigravity-cli" / "brain",
@@ -391,9 +398,22 @@ def convert_obsidian_links(text: str, vault_root: Optional[Path]) -> str:
 
 
 def clean_user_content(text: str, vault_root: Optional[Path] = None) -> str:
-    """Extract <USER_REQUEST> body if present, strip metadata tags, convert Obs links, and escape <> tags."""
-    m = USER_REQUEST_RE.search(text)
-    body = m.group(1).strip() if m else STRIP_TAGS_RE.sub("", text).strip()
+    """Strip metadata tags, unwrap <USER_REQUEST> while keeping surrounding text (e.g. file comments), convert Obs links, and escape <> tags."""
+    stripped = STRIP_TAGS_RE.sub("", text)
+    m = USER_REQUEST_RE.search(stripped)
+    if m:
+        parts = [
+            p
+            for p in (
+                stripped[: m.start()].strip(),
+                m.group(1).strip(),
+                stripped[m.end() :].strip(),
+            )
+            if p
+        ]
+        body = "\n\n".join(parts)
+    else:
+        body = stripped.strip()
     body = convert_obsidian_links(body, vault_root)
     return escape_markdown_tags(body)
 
@@ -768,6 +788,372 @@ def check_archive_status(
     return compute_archive_match(info, title_override, scan_archive_index(archive_dir))
 
 
+def _read_json_file(path: Path, default: Any) -> Any:
+    try:
+        if path.is_file():
+            return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        pass
+    return default
+
+
+def _write_json_file(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
+
+
+def _iso_to_utc8(raw: str) -> str:
+    if not raw:
+        return ""
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(TZ_UTC8).strftime("%Y-%m-%d %H:%M:%S")
+    except Exception:
+        return raw
+
+
+def _epoch_to_utc8(ts: float) -> str:
+    return datetime.fromtimestamp(ts, tz=TZ_UTC8).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _get_agy_ls_credentials() -> tuple[str, str]:
+    addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
+    token = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
+    if addr and token:
+        return addr, token
+    cached = _read_json_file(AGY_LS_CACHE_PATH, {})
+    return str(cached.get("address") or "").strip(), str(cached.get("csrf_token") or "").strip()
+
+
+def fetch_agy_live_states() -> tuple[bool, Dict[str, Dict[str, Any]]]:
+    addr, token = _get_agy_ls_credentials()
+    if not addr or not token:
+        return False, {}
+    if addr.startswith("localhost:"):
+        addr = "127.0.0.1:" + addr[len("localhost:"):]
+    url = f"http://{addr}/product.v1.ConversationService/ListConversations"
+    req = urllib.request.Request(
+        url,
+        data=json.dumps({"pageSize": 50, "includeArchived": False}).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Connect-Protocol-Version": "1",
+            "x-antigravity-csrf-token": token,
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=3.0) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        return False, {}
+
+    out: Dict[str, Dict[str, Any]] = {}
+    for item in payload.get("conversations") or []:
+        cid = str(item.get("id") or "")
+        if not cid:
+            continue
+        state = item.get("state") or {}
+        ann = item.get("annotations") or {}
+        meta = item.get("metadata") or {}
+        out[cid] = {
+            "runState": str(state.get("runState") or ""),
+            "updateTime": str(state.get("updateTime") or ""),
+            "summary": str(state.get("summary") or ""),
+            "title": str(ann.get("title") or ""),
+            "pinned": bool(ann.get("pinned")),
+            "tags": ann.get("tags") or meta.get("tags") or [],
+            "groupId": str(ann.get("conversationGroupId") or ""),
+        }
+    return True, out
+
+
+def _find_tmux_bin() -> Optional[str]:
+    found = shutil.which("tmux")
+    if found:
+        return found
+    for candidate in ("/opt/homebrew/bin/tmux", "/usr/local/bin/tmux"):
+        if Path(candidate).is_file():
+            return candidate
+    return None
+
+
+def list_tmux_panes() -> List[Dict[str, Any]]:
+    tmux_bin = _find_tmux_bin()
+    if not tmux_bin:
+        return []
+    fmt = "#{session_name}\t#{pane_id}\t#{pane_current_command}\t#{pane_current_path}\t#{pane_active}"
+    try:
+        proc = subprocess.run(
+            [tmux_bin, "list-panes", "-a", "-F", fmt],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+    except Exception:
+        return []
+    if proc.returncode != 0:
+        return []
+    panes: List[Dict[str, Any]] = []
+    for line in proc.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 5:
+            continue
+        panes.append(
+            {
+                "session": parts[0],
+                "pane_id": parts[1],
+                "command": parts[2],
+                "cwd": parts[3],
+                "active": parts[4] == "1",
+            }
+        )
+    return panes
+
+
+TMUX_TARGET_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
+
+
+def capture_tmux_pane(target: str, lines: int = 40) -> tuple[bool, str]:
+    if not target or not TMUX_TARGET_RE.match(target):
+        return False, "Invalid tmux target"
+    tmux_bin = _find_tmux_bin()
+    if not tmux_bin:
+        return False, "tmux not installed"
+    safe_lines = max(5, min(200, int(lines)))
+    try:
+        proc = subprocess.run(
+            [tmux_bin, "capture-pane", "-t", target, "-p", "-S", f"-{safe_lines}"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+    except Exception as exc:
+        return False, str(exc)
+    if proc.returncode != 0:
+        return False, proc.stderr.strip() or "Failed to capture pane"
+    return True, proc.stdout
+
+
+def _infer_claude_account(transcript_path: str = "", explicit: str = "") -> str:
+    if explicit:
+        return explicit
+    for part in Path(transcript_path).parts:
+        if part.startswith(".claude-") and part != ".claude":
+            return part[len(".claude-"):]
+    return "default"
+
+
+def update_claude_hook(payload: Dict[str, Any]) -> Dict[str, Any]:
+    event = str(payload.get("hook_event_name") or payload.get("event") or "")
+    session_id = str(payload.get("session_id") or "").strip()
+    transcript_path = str(payload.get("transcript_path") or "").strip()
+    cwd = str(payload.get("cwd") or "").strip()
+    account = _infer_claude_account(transcript_path, str(payload.get("account") or "").strip())
+
+    status_map = {
+        "UserPromptSubmit": "running",
+        "PreToolUse": "running",
+        "PostToolUse": "running",
+        "Notification": "waiting",
+        "PermissionRequest": "waiting",
+        "Stop": "idle",
+        "SubagentStop": "idle",
+        "SessionStart": "idle",
+        "SessionEnd": "ended",
+    }
+    status = status_map.get(event, str(payload.get("status") or "idle"))
+    key = session_id or f"{account}:{cwd}"
+    now_iso = datetime.now(TZ_UTC8).isoformat(timespec="seconds")
+
+    record = {
+        "session_id": session_id,
+        "account": account,
+        "cwd": cwd,
+        "transcript_path": transcript_path,
+        "event": event,
+        "status": status,
+        "message": str(payload.get("message") or "")[:200],
+        "updated_at": now_iso,
+        "updated_epoch": datetime.now(timezone.utc).timestamp(),
+    }
+    with _DASHBOARD_LOCK:
+        data = _read_json_file(CLAUDE_HOOKS_PATH, {})
+        if not isinstance(data, dict):
+            data = {}
+        data[key] = record
+        # Keep only most recent 100 entries
+        if len(data) > 100:
+            sorted_items = sorted(
+                data.items(),
+                key=lambda kv: float(kv[1].get("updated_epoch") or 0),
+                reverse=True,
+            )[:100]
+            data = dict(sorted_items)
+        _write_json_file(CLAUDE_HOOKS_PATH, data)
+    return record
+
+
+def _decode_claude_project_dir(name: str) -> str:
+    if name.startswith("-"):
+        return "/" + name[1:].replace("-", "/")
+    return name
+
+
+def _extract_claude_session_preview(jsonl_path: Path) -> str:
+    try:
+        with jsonl_path.open("r", encoding="utf-8", errors="replace") as f:
+            for _ in range(25):
+                line = f.readline()
+                if not line:
+                    break
+                obj = json.loads(line)
+                if obj.get("type") == "user":
+                    msg = obj.get("message") or {}
+                    content = msg.get("content")
+                    if isinstance(content, str):
+                        text = content.strip()
+                    elif isinstance(content, list):
+                        text = " ".join(
+                            str(b.get("text") or "")
+                            for b in content
+                            if isinstance(b, dict) and b.get("type") == "text"
+                        ).strip()
+                    else:
+                        text = ""
+                    if text:
+                        return text.replace("\n", " ")[:120]
+    except Exception:
+        pass
+    return ""
+
+
+def discover_claude_sessions(tmux_panes: List[Dict[str, Any]], limit: int = 24) -> List[Dict[str, Any]]:
+    with _DASHBOARD_LOCK:
+        hooks_data = _read_json_file(CLAUDE_HOOKS_PATH, {})
+    if not isinstance(hooks_data, dict):
+        hooks_data = {}
+
+    tmux_by_cwd: Dict[str, List[Dict[str, Any]]] = {}
+    for pane in tmux_panes:
+        tmux_by_cwd.setdefault(pane.get("cwd") or "", []).append(pane)
+
+    sessions_by_id: Dict[str, Dict[str, Any]] = {}
+    cutoff = datetime.now(timezone.utc).timestamp() - 7 * 86400
+
+    for cfg_dir in sorted(Path.home().glob(".claude*")):
+        projects_dir = cfg_dir / "projects"
+        if not projects_dir.is_dir():
+            continue
+        account = "default" if cfg_dir.name == ".claude" else cfg_dir.name[len(".claude-"):]
+        candidates: List[tuple[float, Path, str]] = []
+        for proj in projects_dir.iterdir():
+            if not proj.is_dir():
+                continue
+            for jf in proj.glob("*.jsonl"):
+                try:
+                    mtime = jf.stat().st_mtime
+                except OSError:
+                    continue
+                if mtime >= cutoff:
+                    candidates.append((mtime, jf, proj.name))
+        candidates.sort(key=lambda x: x[0], reverse=True)
+        for mtime, jf, proj_name in candidates[:limit]:
+            sid = jf.stem
+            hook = hooks_data.get(sid) or {}
+            cwd = str(hook.get("cwd") or _decode_claude_project_dir(proj_name))
+            status = str(hook.get("status") or ("running" if (datetime.now(timezone.utc).timestamp() - mtime) < 45 else "idle"))
+            panes = tmux_by_cwd.get(cwd, [])
+            sessions_by_id[sid] = {
+                "id": sid,
+                "account": account,
+                "cwd": cwd,
+                "project": Path(cwd).name or cwd,
+                "status": status,
+                "event": str(hook.get("event") or ""),
+                "preview": _extract_claude_session_preview(jf),
+                "updated_at": _epoch_to_utc8(max(mtime, float(hook.get("updated_epoch") or 0))),
+                "sort_ts": max(mtime, float(hook.get("updated_epoch") or 0)),
+                "tmux_session": panes[0]["session"] if panes else "",
+            }
+
+    # Include hook-only entries not yet matched to a jsonl file
+    for key, hook in hooks_data.items():
+        if not isinstance(hook, dict):
+            continue
+        sid = str(hook.get("session_id") or key)
+        if sid in sessions_by_id:
+            continue
+        cwd = str(hook.get("cwd") or "")
+        panes = tmux_by_cwd.get(cwd, [])
+        sessions_by_id[sid] = {
+            "id": sid,
+            "account": str(hook.get("account") or "default"),
+            "cwd": cwd,
+            "project": Path(cwd).name or cwd,
+            "status": str(hook.get("status") or "idle"),
+            "event": str(hook.get("event") or ""),
+            "preview": str(hook.get("message") or ""),
+            "updated_at": str(hook.get("updated_at") or ""),
+            "sort_ts": float(hook.get("updated_epoch") or 0),
+            "tmux_session": panes[0]["session"] if panes else "",
+        }
+
+    items = list(sessions_by_id.values())
+    items.sort(key=lambda x: float(x.get("sort_ts") or 0), reverse=True)
+    return items[:limit]
+
+
+def build_dashboard_payload() -> Dict[str, Any]:
+    ls_connected, live_states = fetch_agy_live_states()
+    agy_items: List[Dict[str, Any]] = []
+    for c in discover_conversations()[:24]:
+        live = live_states.get(c.conversation_id) or {}
+        run_state = live.get("runState") or ""
+        if run_state == "RUN_STATE_RUNNING":
+            status = "running"
+        elif run_state == "RUN_STATE_CANCELLING":
+            status = "waiting"
+        elif run_state == "RUN_STATE_IDLE":
+            status = "idle"
+        else:
+            status = "idle"
+        title = resolve_title(c, live.get("title") or "")
+        updated = _iso_to_utc8(live.get("updateTime") or c.last_modified_time)
+        agy_items.append(
+            {
+                "id": c.conversation_id,
+                "title": title,
+                "preview": (live.get("summary") or c.preview or "")[:140],
+                "source": c.source or "antigravity",
+                "status": status,
+                "run_state": run_state or "UNKNOWN",
+                "tags": live.get("tags") or [],
+                "group_id": live.get("groupId") or "",
+                "updated_at": updated,
+                "step_count": c.step_count,
+            }
+        )
+
+    tmux_panes = list_tmux_panes()
+    claude_items = discover_claude_sessions(tmux_panes)
+
+    return {
+        "generated_at": datetime.now(TZ_UTC8).strftime("%Y-%m-%d %H:%M:%S"),
+        "ls_connected": ls_connected,
+        "tmux_available": _find_tmux_bin() is not None,
+        "antigravity": agy_items,
+        "claude": claude_items,
+        "tmux": tmux_panes,
+    }
+
+
 GUI_HTML = """<!doctype html>
 <html lang="zh-Hant">
 <head>
@@ -822,6 +1208,7 @@ GUI_HTML = """<!doctype html>
   <label><input type="checkbox" id="opt-tools" /> Tool calls</label>
   <label><input type="checkbox" id="opt-system" /> System</label>
   <label><input type="checkbox" id="opt-raw" /> Raw user</label>
+  <a class="btn" href="/dashboard" title="開啟多 Agent 統一狀態看板">📊 Dashboard</a>
   <a class="btn" href="/agy-remote-export.user.js" target="_blank" title="安裝或更新 Tampermonkey 油猴子腳本">🧩 安裝/更新腳本</a>
 </header>
 <main>
@@ -1500,6 +1887,290 @@ USERSCRIPT_JS = r"""
 """
 
 
+DASHBOARD_HTML = """<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>Unified Agent Dashboard</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #0f172a; --panel: #1e293b; --card: #162032; --border: #334155;
+    --text: #e2e8f0; --muted: #94a3b8; --accent: #38bdf8;
+    --run-fg: #38bdf8; --run-bg: rgba(56, 189, 248, 0.16);
+    --wait-fg: #fbbf24; --wait-bg: rgba(245, 158, 11, 0.2);
+    --idle-fg: #4ade80; --idle-bg: rgba(34, 197, 94, 0.14);
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      --bg: #f1f5f9; --panel: #ffffff; --card: #ffffff; --border: #cbd5e1;
+      --text: #0f172a; --muted: #64748b; --accent: #0284c7;
+      --run-fg: #0369a1; --run-bg: rgba(2, 132, 199, 0.12);
+      --wait-fg: #b45309; --wait-bg: rgba(217, 119, 6, 0.16);
+      --idle-fg: #15803d; --idle-bg: rgba(22, 163, 74, 0.12);
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: var(--bg); color: var(--text); min-height: 100vh; display: flex; flex-direction: column; }
+  header { position: sticky; top: 0; z-index: 10; padding: 10px 14px; background: var(--panel); border-bottom: 1px solid var(--border); display: flex; flex-direction: column; gap: 8px; }
+  .top-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .top-row h1 { font-size: 16px; margin: 0; display: flex; align-items: center; gap: 8px; }
+  .pills { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  .pill { font-size: 12px; padding: 3px 9px; border-radius: 999px; border: 1px solid var(--border); background: var(--bg); color: var(--muted); }
+  .pill.run { color: var(--run-fg); background: var(--run-bg); border-color: transparent; font-weight: 600; }
+  .pill.wait { color: var(--wait-fg); background: var(--wait-bg); border-color: transparent; font-weight: 600; }
+  .pill.idle { color: var(--idle-fg); background: var(--idle-bg); border-color: transparent; }
+  .controls { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  input[type="search"], select { padding: 7px 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg); color: var(--text); font-size: 14px; }
+  input[type="search"] { flex: 1; min-width: 180px; }
+  button, a.btn { padding: 7px 11px; border-radius: 8px; border: 1px solid var(--border); background: var(--panel); color: var(--text); font-size: 13px; text-decoration: none; cursor: pointer; display: inline-flex; align-items: center; gap: 4px; }
+  button:hover, a.btn:hover { border-color: var(--accent); }
+  main { padding: 14px; flex: 1; max-width: 1400px; width: 100%; margin: 0 auto; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(310px, 1fr)); gap: 12px; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; }
+  .card.status-running { border-left: 4px solid var(--run-fg); }
+  .card.status-waiting { border-left: 4px solid var(--wait-fg); }
+  .card.status-idle { border-left: 4px solid var(--idle-fg); }
+  .card-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
+  .card-title { font-weight: 600; font-size: 14px; line-height: 1.35; word-break: break-word; }
+  .badge { font-size: 11px; font-weight: 600; padding: 2px 7px; border-radius: 999px; white-space: nowrap; }
+  .badge.running { background: var(--run-bg); color: var(--run-fg); }
+  .badge.waiting { background: var(--wait-bg); color: var(--wait-fg); }
+  .badge.idle { background: var(--idle-bg); color: var(--idle-fg); }
+  .badge.ended { background: rgba(148,163,184,0.16); color: var(--muted); }
+  .meta { font-size: 12px; color: var(--muted); display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .tag { font-size: 11px; padding: 1px 6px; border-radius: 6px; background: rgba(148,163,184,0.14); color: var(--text); }
+  .preview { font-size: 12.5px; color: var(--muted); line-height: 1.45; word-break: break-word; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+  .actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: auto; padding-top: 4px; }
+  .actions button, .actions a.btn { font-size: 12px; padding: 5px 9px; }
+  .section-title { font-size: 13px; font-weight: 600; color: var(--muted); margin: 16px 0 8px; text-transform: uppercase; letter-spacing: 0.04em; }
+  .section-title:first-child { margin-top: 0; }
+  dialog { width: min(92vw, 760px); max-height: 82vh; border: 1px solid var(--border); border-radius: 12px; background: var(--panel); color: var(--text); padding: 0; }
+  dialog::backdrop { background: rgba(0,0,0,0.6); }
+  .dlg-head { padding: 10px 14px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; }
+  .dlg-body { padding: 12px 14px; overflow: auto; max-height: calc(82vh - 52px); }
+  pre.term { margin: 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; line-height: 1.45; white-space: pre-wrap; word-break: break-word; }
+  .empty { color: var(--muted); font-size: 13px; padding: 18px 0; }
+</style>
+</head>
+<body>
+<header>
+  <div class="top-row">
+    <h1><span>📊</span> Unified Agent Dashboard</h1>
+    <div class="pills" id="summary-pills"></div>
+    <div class="pills">
+      <button id="btn-refresh">🔄 刷新</button>
+      <label style="font-size:12px;display:flex;align-items:center;gap:4px;cursor:pointer;">
+        <input type="checkbox" id="opt-auto" checked /> 5s 自動更新
+      </label>
+      <a class="btn" href="/">📄 匯出器</a>
+    </div>
+  </div>
+  <div class="controls">
+    <input id="q" type="search" placeholder="搜尋對話標題、專案、ID、tmux..." />
+    <select id="f-status">
+      <option value="all">全部狀態</option>
+      <option value="running">執行中</option>
+      <option value="waiting">待確認</option>
+      <option value="idle">閒置</option>
+    </select>
+    <select id="f-source">
+      <option value="all">全部來源</option>
+      <option value="antigravity">Antigravity</option>
+      <option value="claude">Claude Code (全部)</option>
+      <option value="claude:default">Claude (default)</option>
+      <option value="claude:ghsr">Claude (ghsr)</option>
+      <option value="tmux">tmux panes</option>
+    </select>
+  </div>
+</header>
+<main id="content"><div class="empty">載入中...</div></main>
+<dialog id="dlg">
+  <div class="dlg-head">
+    <strong id="dlg-title">終端機預覽</strong>
+    <div style="display:flex;gap:8px;">
+      <button id="dlg-reload">🔄</button>
+      <button id="dlg-close">關閉</button>
+    </div>
+  </div>
+  <div class="dlg-body"><pre class="term" id="dlg-pre"></pre></div>
+</dialog>
+<script>
+const elContent = document.getElementById("content");
+const elPills = document.getElementById("summary-pills");
+const elQ = document.getElementById("q");
+const elStatus = document.getElementById("f-status");
+const elSource = document.getElementById("f-source");
+const elAuto = document.getElementById("opt-auto");
+const dlg = document.getElementById("dlg");
+const dlgTitle = document.getElementById("dlg-title");
+const dlgPre = document.getElementById("dlg-pre");
+let lastData = null;
+let currentTmuxTarget = "";
+
+function esc(s) {
+  return String(s || "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+}
+
+function statusLabel(st) {
+  if (st === "running") return "執行中";
+  if (st === "waiting") return "待確認";
+  if (st === "ended") return "已結束";
+  return "閒置";
+}
+
+function renderCard(item, kind) {
+  const st = item.status || "idle";
+  const badge = `<span class="badge ${esc(st)}">${statusLabel(st)}</span>`;
+  let tagsHtml = "";
+  if (kind === "agy") {
+    tagsHtml += `<span class="tag">${esc(item.source || "antigravity")}</span>`;
+    (item.tags || []).forEach(t => { tagsHtml += `<span class="tag">#${esc(t)}</span>`; });
+  } else if (kind === "claude") {
+    tagsHtml += `<span class="tag">Claude: ${esc(item.account)}</span>`;
+    if (item.tmux_session) tagsHtml += `<span class="tag">tmux: ${esc(item.tmux_session)}</span>`;
+  } else if (kind === "tmux") {
+    tagsHtml += `<span class="tag">tmux: ${esc(item.session)}</span><span class="tag">${esc(item.command)}</span>`;
+  }
+
+  let actionsHtml = "";
+  if (kind === "agy") {
+    actionsHtml += `<a class="btn" href="/api/export/${encodeURIComponent(item.id)}" target="_blank">檢視 Markdown</a>`;
+  }
+  const tmuxTarget = kind === "tmux" ? item.pane_id : (item.tmux_session || "");
+  if (tmuxTarget) {
+    actionsHtml += `<button data-tmux="${esc(tmuxTarget)}" data-label="${esc(item.title || item.project || item.session)}">📺 終端機畫面</button>`;
+  }
+
+  const title = kind === "agy" ? item.title : (kind === "claude" ? (item.project || item.id) : `${item.session} (${item.pane_id})`);
+  const sub = kind === "tmux" ? item.cwd : (item.preview || item.cwd || "");
+  const timeStr = item.updated_at ? `<span>${esc(item.updated_at)}</span>` : "";
+
+  return `
+    <div class="card status-${esc(st)}">
+      <div class="card-head">
+        <div class="card-title">${esc(title)}</div>
+        ${badge}
+      </div>
+      <div class="meta">${tagsHtml}${timeStr}</div>
+      ${sub ? `<div class="preview">${esc(sub)}</div>` : ""}
+      ${actionsHtml ? `<div class="actions">${actionsHtml}</div>` : ""}
+    </div>`;
+}
+
+function render() {
+  if (!lastData) return;
+  const q = elQ.value.trim().toLowerCase();
+  const fs = elStatus.value;
+  const fsrc = elSource.value;
+
+  const allAgy = (lastData.antigravity || []).map(x => ({...x, _kind: "agy", _srcKey: "antigravity"}));
+  const allClaude = (lastData.claude || []).map(x => ({...x, _kind: "claude", _srcKey: `claude:${x.account}`}));
+  const allTmux = (lastData.tmux || []).map(x => ({...x, _kind: "tmux", _srcKey: "tmux", status: "running"}));
+
+  const counts = { running: 0, waiting: 0, idle: 0 };
+  [...allAgy, ...allClaude].forEach(x => {
+    const s = x.status || "idle";
+    if (counts[s] !== undefined) counts[s] += 1;
+  });
+
+  elPills.innerHTML = `
+    <span class="pill run">執行中 ${counts.running}</span>
+    <span class="pill wait">待確認 ${counts.waiting}</span>
+    <span class="pill idle">閒置 ${counts.idle}</span>
+    <span class="pill">LS ${lastData.ls_connected ? "🟢" : "⚪"}</span>
+    <span class="pill">tmux ${lastData.tmux_available ? "🟢" : "⚪"}</span>
+    <span class="pill">${esc(lastData.generated_at)}</span>
+  `;
+
+  function matchItem(x) {
+    if (fs !== "all" && (x.status || "idle") !== fs) return false;
+    if (fsrc === "claude") {
+      if (x._kind !== "claude") return false;
+    } else if (fsrc !== "all" && x._srcKey !== fsrc) {
+      return false;
+    }
+    if (q) {
+      const hay = [x.title, x.project, x.id, x.preview, x.cwd, x.session, x.tmux_session, x.account].join(" ").toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  }
+
+  let html = "";
+  const claudeShown = allClaude.filter(matchItem);
+  const agyShown = allAgy.filter(matchItem);
+  const tmuxShown = fsrc === "tmux" || fsrc === "all" ? allTmux.filter(matchItem) : [];
+
+  if (claudeShown.length) {
+    html += `<div class="section-title">Claude Code 雙帳號 (${claudeShown.length})</div><div class="grid">` +
+      claudeShown.map(x => renderCard(x, "claude")).join("") + `</div>`;
+  }
+  if (agyShown.length) {
+    html += `<div class="section-title">Antigravity (${agyShown.length})</div><div class="grid">` +
+      agyShown.map(x => renderCard(x, "agy")).join("") + `</div>`;
+  }
+  if (tmuxShown.length) {
+    html += `<div class="section-title">tmux Panes (${tmuxShown.length})</div><div class="grid">` +
+      tmuxShown.map(x => renderCard(x, "tmux")).join("") + `</div>`;
+  }
+  if (!html) {
+    html = `<div class="empty">沒有符合篩選條件的對話或工作階段。</div>`;
+  }
+  elContent.innerHTML = html;
+
+  elContent.querySelectorAll("button[data-tmux]").forEach(btn => {
+    btn.addEventListener("click", () => openTmuxModal(btn.dataset.tmux, btn.dataset.label));
+  });
+}
+
+async function loadDashboard() {
+  try {
+    const res = await fetch("/api/dashboard");
+    lastData = await res.json();
+    render();
+  } catch (err) {
+    elContent.innerHTML = `<div class="empty">讀取失敗：${esc(err.message)}</div>`;
+  }
+}
+
+async function openTmuxModal(target, label) {
+  currentTmuxTarget = target;
+  dlgTitle.textContent = `tmux: ${label || target}`;
+  dlgPre.textContent = "載入中...";
+  if (!dlg.open) dlg.showModal();
+  await reloadTmuxModal();
+}
+
+async function reloadTmuxModal() {
+  if (!currentTmuxTarget) return;
+  try {
+    const res = await fetch(`/api/tmux/capture?session=${encodeURIComponent(currentTmuxTarget)}&lines=60`);
+    const data = await res.json();
+    dlgPre.textContent = data.ok ? (data.output || "(空白)") : (data.error || "無法讀取");
+  } catch (err) {
+    dlgPre.textContent = `錯誤：${err.message}`;
+  }
+}
+
+document.getElementById("btn-refresh").addEventListener("click", loadDashboard);
+document.getElementById("dlg-close").addEventListener("click", () => dlg.close());
+document.getElementById("dlg-reload").addEventListener("click", reloadTmuxModal);
+elQ.addEventListener("input", render);
+elStatus.addEventListener("change", render);
+elSource.addEventListener("change", render);
+
+loadDashboard();
+setInterval(() => {
+  if (elAuto.checked && !document.hidden) loadDashboard();
+}, 5000);
+</script>
+</body>
+</html>
+"""
+
+
 def run_gui(port: int, open_browser: bool = True, archive_dir: Optional[Path] = None) -> None:
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:
@@ -1507,13 +2178,54 @@ def run_gui(port: int, open_browser: bool = True, archive_dir: Optional[Path] = 
 
         def _send_cors(self) -> None:
             self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
             self.send_header("Access-Control-Allow-Headers", "*")
+
+        def _send_json(self, status: int, data: Any) -> None:
+            body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self._send_cors()
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
 
         def do_OPTIONS(self) -> None:
             self.send_response(204)
             self._send_cors()
             self.end_headers()
+
+        def do_POST(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(min(length, 1024 * 1024)) if length > 0 else b"{}"
+            try:
+                payload = json.loads(raw.decode("utf-8") or "{}")
+            except Exception:
+                self._send_json(400, {"ok": False, "error": "Invalid JSON"})
+                return
+
+            if parsed.path == "/api/hooks/claude":
+                if not isinstance(payload, dict):
+                    self._send_json(400, {"ok": False, "error": "JSON object required"})
+                    return
+                rec = update_claude_hook(payload)
+                self._send_json(200, {"ok": True, "record": rec})
+                return
+
+            if parsed.path == "/api/ls/register":
+                addr = str(payload.get("address") or "").strip()
+                token = str(payload.get("csrf_token") or "").strip()
+                if not addr or not token:
+                    self._send_json(400, {"ok": False, "error": "address and csrf_token required"})
+                    return
+                with _DASHBOARD_LOCK:
+                    _write_json_file(AGY_LS_CACHE_PATH, {"address": addr, "csrf_token": token})
+                self._send_json(200, {"ok": True})
+                return
+
+            self._send_json(404, {"ok": False, "error": "Not found"})
 
         def do_GET(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
@@ -1525,6 +2237,34 @@ def run_gui(port: int, open_browser: bool = True, archive_dir: Optional[Path] = 
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
+                return
+
+            if parsed.path == "/dashboard":
+                body = DASHBOARD_HTML.encode("utf-8")
+                self.send_response(200)
+                self._send_cors()
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            if parsed.path == "/api/dashboard":
+                self._send_json(200, build_dashboard_payload())
+                return
+
+            if parsed.path == "/api/tmux/capture":
+                qs = urllib.parse.parse_qs(parsed.query)
+                target = qs.get("session", [""])[0].strip()
+                try:
+                    lines = int(qs.get("lines", ["40"])[0])
+                except ValueError:
+                    lines = 40
+                ok, out = capture_tmux_pane(target, lines)
+                if ok:
+                    self._send_json(200, {"ok": True, "session": target, "output": out})
+                else:
+                    self._send_json(400, {"ok": False, "error": out})
                 return
 
             if parsed.path == "/agy-remote-export.user.js":
