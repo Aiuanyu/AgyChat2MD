@@ -35,3 +35,11 @@ Git author for this repo: `Aiuanyu <aiuanyu777@gmail.com>`
    - Use JS regex `/u` flag when stripping emoji so UTF-16 surrogate pairs are never split.
 5. **Web UI Light/Dark contrast**: Badge colors in `GUI_HTML` must use CSS variables under `:root` and `@media (prefers-color-scheme: light)` so `✓ 已最新` and `↻ 有更新` stay legible in light mode.
 6. **Runtime sync**: When updating `agy-export`, ensure `~/.local/bin/agy-export` (or `~/bin/agy-export`) symlinks to the repo file, restart `agy-export serve` if running, and bump `@version` inside `USERSCRIPT_JS` when changing the userscript.
+
+## Attention ("待我回應") & Push Notifications
+
+- State store: `~/.config/agy-export/attention.json` (never committed). Levels: `red` = blocked on permission/approval (Claude `PermissionRequest`, or `Notification` whose message mentions permission), `yellow` = turn finished / idle (Claude `Stop`, Agy `RUNNING→IDLE` transition seen by the 6s poller, Gemini `streaming→idle` from the userscript). Only observed *transitions* create records; long-idle conversations are never flagged.
+- Clearing: Claude `UserPromptSubmit`/`SessionEnd`; Agy back to `RUNNING`; Gemini streaming again; a red Claude item also self-clears when its transcript file is written after the prompt (no PreToolUse/PostToolUse hook needed). Manual: `POST /api/attention {action: ack|snooze, key, minutes}`. Records expire (red 24h, yellow 12h).
+- `/dashboard` pins the section at the top, sets `(N) 待回應` in the tab title and a count favicon badge.
+- Notifier (`attention_notify_tick`, every 20s) reads `~/.config/agy-export/notify.json` (never committed; defaults in `NOTIFY_DEFAULTS`): macOS notification for `mac_levels`, then Telegram escalation for `escalate_levels` after `escalate_after_min`, repeating every `repeat_every_min` up to `max_repeats`, silent during `quiet_hours` (UTC+8). **Telegram text is generic counts only — never put conversation titles/content in push messages.**
+- Telegram setup: create a bot with BotFather, put `{"telegram_bot_token": "..."}` in `notify.json`, message the bot once, then run `agy-export notify-test` (auto-discovers and saves `telegram_chat_id`, sends a test).

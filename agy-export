@@ -28,9 +28,28 @@ TITLES_CACHE_PATH = Path.home() / ".config" / "agy-export" / "titles.json"
 CLAUDE_HOOKS_PATH = Path.home() / ".config" / "agy-export" / "claude-hooks.json"
 AGY_LS_CACHE_PATH = Path.home() / ".config" / "agy-export" / "agy-ls.json"
 AGY_REMOTE_URL_PATH = Path.home() / ".config" / "agy-export" / "agy-remote-base.txt"
+AGY_REMOTE_BASES_PATH = Path.home() / ".config" / "agy-export" / "agy-remote-bases.json"
 GROUPS_PATH = Path.home() / ".config" / "agy-export" / "groups.json"
 GEMINI_REPORT_PATH = Path.home() / ".config" / "agy-export" / "gemini-web.json"
 _DASHBOARD_LOCK = threading.Lock()
+ATTENTION_PATH = Path.home() / ".config" / "agy-export" / "attention.json"
+NOTIFY_CONFIG_PATH = Path.home() / ".config" / "agy-export" / "notify.json"
+ACCOUNTS_PATH = Path.home() / ".config" / "agy-export" / "accounts.json"
+_CLAUDE_META_CACHE: Dict[str, Any] = {}
+_ANN_TITLE_CACHE: Dict[str, Any] = {}
+_DESKTOP_SESS_CACHE: Dict[str, Any] = {}
+_AGY_ACT_CACHE: Dict[str, Any] = {"ts": 0.0, "map": {}}
+_AGY_FILE_ACTIVE: Dict[str, bool] = {}
+AGY_ACTIVE_SECS = 30.0  # file untouched this long => treated as finished (fallback when LS is unreachable)
+_ZEN_TABS_CACHE: Dict[str, Any] = {"ts": 0.0, "ok": False, "tabs": []}
+TAB_HOST_ALLOWLIST = ("antigravity.google.com", "gemini.google.com", "claude.ai")
+ZEN_BRIDGE_URL = os.environ.get("ZEN_TABS_BRIDGE_URL", "http://127.0.0.1:27680")
+ICON_DIR = Path.home() / ".config" / "agy-export" / "icons"
+OWNER_OVERRIDES_PATH = Path.home() / ".config" / "agy-export" / "owner-overrides.json"
+SESSION_KINDS_PATH = Path.home() / ".config" / "agy-export" / "session-kinds.json"
+CLAUDE_DESKTOP_SESSIONS_DIR = Path.home() / "Library" / "Application Support" / "Claude" / "claude-code-sessions"
+_ATTN_LOCK = threading.Lock()
+_AGY_PREV_RUN: Dict[str, str] = {}
 SUMMARIES_DB = GEMINI_DIR / "antigravity" / "conversation_summaries.db"
 BRAIN_ROOTS = [
     GEMINI_DIR / "antigravity-cli" / "brain",
@@ -845,26 +864,40 @@ def _get_agy_ls_credentials() -> tuple[str, str]:
 
 
 def fetch_agy_live_states() -> tuple[bool, Dict[str, Dict[str, Any]]]:
-    addr, token = _get_agy_ls_credentials()
-    if not addr or not token:
-        return False, {}
-    if addr.startswith("localhost:"):
-        addr = "127.0.0.1:" + addr[len("localhost:"):]
-    url = f"http://{addr}/product.v1.ConversationService/ListConversations"
-    req = urllib.request.Request(
-        url,
-        data=json.dumps({"pageSize": 50, "includeArchived": False}).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "Connect-Protocol-Version": "1",
-            "x-antigravity-csrf-token": token,
-        },
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=3.0) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
-    except Exception:
+    candidates: List[tuple[str, str]] = []
+    cached = _read_json_file(AGY_LS_CACHE_PATH, {})
+    c_addr = str(cached.get("address") or "").strip()
+    c_token = str(cached.get("csrf_token") or "").strip()
+    if c_addr and c_token:
+        candidates.append((c_addr, c_token))
+    e_addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
+    e_token = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
+    if e_addr and e_token and (e_addr, e_token) not in candidates:
+        candidates.append((e_addr, e_token))
+
+    payload = None
+    for addr, token in candidates:
+        if addr.startswith("localhost:"):
+            addr = "127.0.0.1:" + addr[len("localhost:"):]
+        url = f"http://{addr}/product.v1.ConversationService/ListConversations"
+        req = urllib.request.Request(
+            url,
+            data=json.dumps({"pageSize": 100, "includeArchived": False}).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Connect-Protocol-Version": "1",
+                "x-antigravity-csrf-token": token,
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=2.0) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+                break
+        except Exception:
+            continue
+
+    if payload is None:
         return False, {}
 
     out: Dict[str, Dict[str, Any]] = {}
@@ -995,6 +1028,7 @@ def update_claude_hook(payload: Dict[str, Any]) -> Dict[str, Any]:
         "event": event,
         "status": status,
         "message": str(payload.get("message") or "")[:200],
+        "account_tag": str(payload.get("account_tag") or "").strip()[:20],
         "updated_at": now_iso,
         "updated_epoch": datetime.now(timezone.utc).timestamp(),
     }
@@ -1012,6 +1046,19 @@ def update_claude_hook(payload: Dict[str, Any]) -> Dict[str, Any]:
             )[:100]
             data = dict(sorted_items)
         _write_json_file(CLAUDE_HOOKS_PATH, data)
+    if session_id:
+        akey = f"claude:{session_id}"
+        msg = str(payload.get("message") or "")
+        if event == "PermissionRequest" or (
+            event == "Notification" and re.search(r"permission|approv|許可|授權", msg, re.I)
+        ):
+            attention_set(akey, "claude", "red", account=account, reason=msg[:120],
+                          transcript_path=transcript_path)
+        elif event in ("Stop", "Notification"):
+            attention_set(akey, "claude", "yellow", account=account, reason=msg[:120],
+                          transcript_path=transcript_path)
+        elif event in ("UserPromptSubmit", "SessionEnd", "PreToolUse", "PostToolUse"):
+            attention_clear(akey)
     return record
 
 
@@ -1049,30 +1096,74 @@ def _extract_claude_session_preview(jsonl_path: Path) -> str:
     return ""
 
 
-def _load_agy_remote_base() -> str:
-    try:
-        if AGY_REMOTE_URL_PATH.is_file():
-            val = AGY_REMOTE_URL_PATH.read_text(encoding="utf-8").strip()
-            if val.startswith("https://antigravity.google.com/r/") and len(val) > len("https://antigravity.google.com/r/"):
-                return val.rstrip("/")
-    except Exception:
-        pass
-    return ""
+def _load_agy_remote_bases() -> Dict[str, Any]:
+    with _DASHBOARD_LOCK:
+        data = _read_json_file(AGY_REMOTE_BASES_PATH, {})
+    if not isinstance(data, dict):
+        data = {}
+    by_source = data.get("by_source") if isinstance(data.get("by_source"), dict) else {}
+    by_cid = data.get("by_cid") if isinstance(data.get("by_cid"), dict) else {}
+    # Migrate legacy single base file as CLI fallback if by_source is empty
+    if not by_source and AGY_REMOTE_URL_PATH.is_file():
+        try:
+            legacy = AGY_REMOTE_URL_PATH.read_text(encoding="utf-8").strip().rstrip("/")
+            if legacy.startswith("https://antigravity.google.com/r/"):
+                by_source["CLI"] = legacy
+        except Exception:
+            pass
+    return {"by_source": by_source, "by_cid": by_cid}
 
 
-def _save_agy_remote_base(url: str) -> None:
+def _sanitize_agy_p(cid: str, p: str) -> str:
+    """Reduce an Antigravity Remote `p` param to `c/<cid>[?project=...]`.
+
+    The live URL can carry split panes (`c/A+B+C`), `focused=` and open-file `tab=` state;
+    deep-linking to those would reopen a messy multi-pane layout instead of just this conversation.
+    """
+    raw = urllib.parse.unquote(p or "")
+    if urllib.parse.unquote(raw) != raw:  # double-encoded
+        raw = urllib.parse.unquote(raw)
+    path, _, query = raw.partition("?")
+    ids = [x for x in path[2:].split("+") if x] if path.startswith("c/") else []
+    if cid not in ids:
+        return f"c/{cid}"
+    out = f"c/{cid}"
+    project = (urllib.parse.parse_qs(query).get("project") or [""])[0]
+    if project:
+        out += f"?project={project}"
+    return out
+
+
+def _save_agy_remote_base(url: str, cid: str = "", source: str = "", remote_p: str = "") -> None:
     val = str(url or "").strip().split("?", 1)[0].rstrip("/")
     if not val.startswith("https://antigravity.google.com/r/") or len(val) <= len("https://antigravity.google.com/r/"):
         return
     with _DASHBOARD_LOCK:
-        AGY_REMOTE_URL_PATH.parent.mkdir(parents=True, exist_ok=True)
-        AGY_REMOTE_URL_PATH.write_text(val, encoding="utf-8")
+        data = _read_json_file(AGY_REMOTE_BASES_PATH, {})
+        if not isinstance(data, dict):
+            data = {}
+        by_source = data.get("by_source") if isinstance(data.get("by_source"), dict) else {}
+        by_cid = data.get("by_cid") if isinstance(data.get("by_cid"), dict) else {}
+        if source:
+            by_source[source] = val
+        if cid:
+            entry: Dict[str, str] = {"base": val}
+            if remote_p and cid in urllib.parse.unquote(remote_p):
+                entry["p"] = _sanitize_agy_p(cid, remote_p)
+            by_cid[cid] = entry
+        _write_json_file(AGY_REMOTE_BASES_PATH, {"by_source": by_source, "by_cid": by_cid})
 
 
-def _agy_conversation_url(cid: str) -> str:
-    base = _load_agy_remote_base()
-    if base:
-        return f"{base}?p=c/{urllib.parse.quote(cid, safe='')}"
+def _agy_conversation_url(cid: str, source: str = "") -> str:
+    bases = _load_agy_remote_bases()
+    cid_entry = bases["by_cid"].get(cid)
+    if isinstance(cid_entry, dict) and cid_entry.get("base"):
+        p_val = _sanitize_agy_p(cid, str(cid_entry.get("p") or "")) if cid_entry.get("p") else f"c/{cid}"
+        return f"{cid_entry['base']}?p={urllib.parse.quote(p_val, safe='/')}"
+    src_base = bases["by_source"].get(source) if source else ""
+    if src_base:
+        p_val = f"c/{cid}?project=outside-of-project" if source == "IDE/APP" else f"c/{cid}"
+        return f"{src_base}?p={urllib.parse.quote(p_val, safe='/')}"
     return "https://antigravity.google.com/"
 
 
@@ -1097,12 +1188,208 @@ def _load_claude_live_sessions() -> Dict[str, Dict[str, Any]]:
                     "remote_url": f"https://claude.ai/code/{bridge_id}" if bridge_id else "",
                     "status": str(data.get("status") or ""),
                     "name": str(data.get("name") or ""),
+                    "pid": int(data.get("pid") or 0),
+                    "name_source": str(data.get("nameSource") or ""),
+                    "entrypoint": str(data.get("entrypoint") or ""),
                     "cwd": str(data.get("cwd") or ""),
                     "updated_epoch": updated_ms / 1000.0 if updated_ms > 1e11 else updated_ms,
                 }
             except Exception:
                 continue
     return live
+
+
+def _claude_session_meta(jsonl_path: Path) -> Dict[str, str]:
+    """Latest session title (custom-title / agent-name) and owner accountUuid from a transcript."""
+    try:
+        st = jsonl_path.stat()
+    except OSError:
+        return {"title": "", "owner": ""}
+    ck = str(jsonl_path)
+    cached = _CLAUDE_META_CACHE.get(ck)
+    if cached and cached[0] == st.st_mtime and cached[1] == st.st_size:
+        return cached[2]
+    title = agent = owner = ""
+
+    def scan(chunk: bytes) -> None:
+        nonlocal title, agent, owner
+        for raw in chunk.splitlines():
+            if b'"custom-title"' in raw or b'"agent-name"' in raw or b'"session-owner"' in raw:
+                try:
+                    o = json.loads(raw.decode("utf-8", errors="replace"))
+                except Exception:
+                    continue
+                t = o.get("type")
+                if t == "custom-title" and o.get("customTitle"):
+                    title = str(o["customTitle"])
+                elif t == "agent-name" and o.get("agentName"):
+                    agent = str(o["agentName"])
+                elif t == "session-owner" and o.get("accountUuid"):
+                    owner = str(o["accountUuid"])
+
+    try:
+        with jsonl_path.open("rb") as f:
+            if st.st_size <= 1_500_000:
+                scan(f.read())
+            else:
+                f.seek(-1_000_000, os.SEEK_END)
+                scan(f.read())
+                if not (title or agent) or not owner:
+                    f.seek(0)
+                    head_t, head_a, head_o = title, agent, owner
+                    title = agent = owner = ""
+                    scan(f.read(300_000))
+                    title, agent, owner = head_t or title, head_a or agent, head_o or owner
+    except OSError:
+        pass
+    meta = {"title": title or agent, "owner": owner}
+    _CLAUDE_META_CACHE[ck] = (st.st_mtime, st.st_size, meta)
+    return meta
+
+
+def _claude_desktop_sessions() -> Dict[str, Dict[str, str]]:
+    """Claude desktop app keeps its own per-session record: <accountUuid>/<orgUuid>/local_*.json
+    (title, auto/user-renamed, and the owning account). Keyed by CLI session id."""
+    out: Dict[str, Dict[str, str]] = {}
+    if not CLAUDE_DESKTOP_SESSIONS_DIR.is_dir():
+        return out
+    for f in CLAUDE_DESKTOP_SESSIONS_DIR.glob("*/*/local_*.json"):
+        try:
+            mt = f.stat().st_mtime
+        except OSError:
+            continue
+        cached = _DESKTOP_SESS_CACHE.get(str(f))
+        if cached and cached[0] == mt:
+            rec = cached[1]
+        else:
+            rec = None
+            try:
+                d = json.loads(f.read_text(encoding="utf-8"))
+                sid = str(d.get("cliSessionId") or "")
+                if sid:
+                    rec = {"sid": sid, "title": str(d.get("title") or ""), "owner": f.parts[-3],
+                           "archived": "1" if d.get("isArchived") else ""}
+            except Exception:
+                rec = None
+            _DESKTOP_SESS_CACHE[str(f)] = (mt, rec)
+        if rec:
+            out[rec["sid"]] = rec
+    return out
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _claude_enrich(sid: str, cwd: str, live: Dict[str, Any], dsk: Dict[str, str],
+                   jsonl_title: str, jsonl_owner: str, kinds: Dict[str, str],
+                   hook_tag: str = "", override: str = "") -> Dict[str, Any]:
+    """Resolve kind (desktop / rc / cli), account label (+ basis) and best title for a Claude session.
+
+    Account basis, most to least reliable: the desktop app's per-account session store; for Remote
+    Control sessions the rules in accounts.json `_rules` (the transcript's session-owner reflects the
+    machine's shared login, not the web account that spawned the session); then session-owner.
+    """
+    ep, bridge = live.get("entrypoint", ""), bool(live.get("bridge_id"))
+    if ep:
+        kind = "desktop" if ep == "claude-desktop" else ("rc" if (ep == "sdk-cli" and bridge) else "cli")
+        kinds[sid] = kind
+    else:
+        kind = kinds.get(sid, "desktop" if dsk else "")
+    rules = (_read_json_file(ACCOUNTS_PATH, {}) or {}).get("_rules") or {}
+    label, basis = "", ""
+    if override:
+        label, basis = override, "manual"
+    elif hook_tag:
+        label, basis = hook_tag, "tag"
+    elif dsk.get("owner"):
+        label, basis = claude_account_label(dsk["owner"]), "desktop"
+    elif rules:
+        hay = f"{cwd} {live.get('cwd', '')}"
+        for needle, lab in (rules.get("rc_cwd_contains") or {}).items():
+            if needle and needle in hay:
+                label, basis = str(lab), "rule"
+                break
+        if not label and rules.get("rc_default"):
+            label, basis = str(rules["rc_default"]), "rule"
+    if not label and jsonl_owner:
+        label, basis = claude_account_label(jsonl_owner), "session-owner"
+    name = live.get("name", "")
+    live_title = name if (name and live.get("name_source") != "derived") else ""
+    return {
+        "kind": kind, "owner": label, "owner_basis": basis,
+        "title": live_title or dsk.get("title") or jsonl_title,
+        "archived": bool(dsk.get("archived")),
+    }
+
+
+def claude_account_label(uuid: str) -> str:
+    """accountUuid -> short label via accounts.json (auto-learns from .claude.json logins)."""
+    if not uuid:
+        return ""
+    with _DASHBOARD_LOCK:
+        known = _read_json_file(ACCOUNTS_PATH, {})
+        if not isinstance(known, dict):
+            known = {}
+        if uuid not in known:
+            learned = False
+            for cfg in [Path.home() / ".claude.json", *Path.home().glob(".claude*/.claude.json")]:
+                acct = (_read_json_file(cfg, {}) or {}).get("oauthAccount") or {}
+                au, em = str(acct.get("accountUuid") or ""), str(acct.get("emailAddress") or "")
+                if au and em and au not in known:
+                    known[au] = em.split("@")[0]
+                    learned = True
+            if learned:
+                _write_json_file(ACCOUNTS_PATH, known)
+        return str(known.get(uuid) or f"帳戶 {uuid[:4]}")
+
+
+def _agy_annotations() -> Dict[str, Dict[str, Any]]:
+    """Per-conversation annotations from ~/.gemini/*/annotations/<cid>.pbtxt: title + archived flag.
+    CLI conversations keep both only here (the summaries DB does not list them)."""
+    out: Dict[str, Dict[str, Any]] = {}
+    for ann_dir in sorted((Path.home() / ".gemini").glob("*/annotations")):
+        try:
+            files = list(ann_dir.glob("*.pbtxt"))
+        except OSError:
+            continue
+        for f in files:
+            try:
+                mt = f.stat().st_mtime
+            except OSError:
+                continue
+            cached = _ANN_TITLE_CACHE.get(str(f))
+            if cached and cached[0] == mt:
+                rec = cached[1]
+            else:
+                rec = {"title": "", "archived": False}
+                try:
+                    text = f.read_text(encoding="utf-8", errors="replace")
+                    m = re.search(r'title:"((?:[^"\\]|\\.)*)"', text)
+                    if m:
+                        rec["title"] = re.sub(
+                            r"\\(?:([0-7]{3})|(.))",
+                            lambda mm: chr(int(mm.group(1), 8)) if mm.group(1) else mm.group(2),
+                            m.group(1),
+                        )
+                    rec["archived"] = bool(re.search(r"\barchived:\s*true\b", text))
+                except OSError:
+                    pass
+                _ANN_TITLE_CACHE[str(f)] = (mt, rec)
+            out[f.stem] = rec
+    return out
+
+
+def _agy_annotation_titles() -> Dict[str, str]:
+    return {cid: r["title"] for cid, r in _agy_annotations().items() if r.get("title")}
 
 
 def discover_claude_sessions(tmux_panes: List[Dict[str, Any]], limit: int = 24) -> List[Dict[str, Any]]:
@@ -1112,6 +1399,14 @@ def discover_claude_sessions(tmux_panes: List[Dict[str, Any]], limit: int = 24) 
         hooks_data = {}
 
     live_map = _load_claude_live_sessions()
+    desktop_map = _claude_desktop_sessions()
+    kinds = _read_json_file(SESSION_KINDS_PATH, {})
+    if not isinstance(kinds, dict):
+        kinds = {}
+    kinds_before = dict(kinds)
+    overrides = _read_json_file(OWNER_OVERRIDES_PATH, {})
+    if not isinstance(overrides, dict):
+        overrides = {}
     tmux_by_cwd: Dict[str, List[Dict[str, Any]]] = {}
     for pane in tmux_panes:
         tmux_by_cwd.setdefault(pane.get("cwd") or "", []).append(pane)
@@ -1151,15 +1446,30 @@ def discover_claude_sessions(tmux_panes: List[Dict[str, Any]], limit: int = 24) 
             else:
                 status = "running" if (datetime.now(timezone.utc).timestamp() - mtime) < 45 else "idle"
             panes = tmux_by_cwd.get(cwd, [])
+            meta = _claude_session_meta(jf)
+            enr = _claude_enrich(sid, cwd, live, desktop_map.get(sid) or {}, meta["title"], meta["owner"], kinds,
+                                 str(hook.get("account_tag") or ""), str(overrides.get(sid) or ""))
+            alive = bool(live) and _pid_alive(int(live.get("pid") or 0))
+            if live.get("bridge_id"):
+                kinds[f"bridge:{sid}"] = live["bridge_id"]
+            bridge_id = live.get("bridge_id") or kinds.get(f"bridge:{sid}", "")
+            if not alive and status in ("idle", "waiting", "running"):
+                status = "offline"
             sessions_by_id[sid] = {
                 "id": sid,
                 "account": account,
+                "owner": enr["owner"],
+                "owner_basis": enr["owner_basis"],
+                "kind": enr["kind"],
+                "archived": enr["archived"],
+                "title": enr["title"],
                 "cwd": cwd,
                 "project": Path(cwd).name or cwd,
                 "status": status,
                 "event": str(hook.get("event") or ""),
                 "preview": _extract_claude_session_preview(jf),
-                "remote_url": str(live.get("remote_url") or ""),
+                "remote_url": f"https://claude.ai/code/{bridge_id}" if bridge_id else str(live.get("remote_url") or ""),
+                "live": alive,
                 "updated_at": _epoch_to_utc8(best_ts),
                 "sort_ts": best_ts,
                 "tmux_session": panes[0]["session"] if panes else "",
@@ -1175,12 +1485,20 @@ def discover_claude_sessions(tmux_panes: List[Dict[str, Any]], limit: int = 24) 
         live = live_map.get(sid) or {}
         cwd = str(hook.get("cwd") or live.get("cwd") or "")
         panes = tmux_by_cwd.get(cwd, [])
+        hmeta = {"title": "", "owner": ""}
+        if hook.get("transcript_path"):
+            hmeta = _claude_session_meta(Path(str(hook["transcript_path"])))
         sessions_by_id[sid] = {
             "id": sid,
+            **{k: v for k, v in _claude_enrich(
+                sid, cwd, live, desktop_map.get(sid) or {}, hmeta["title"], hmeta["owner"], kinds,
+                str(hook.get("account_tag") or ""), str(overrides.get(sid) or "")
+            ).items()},
             "account": str(hook.get("account") or "default"),
             "cwd": cwd,
             "project": Path(cwd).name or cwd,
-            "status": str(hook.get("status") or "idle"),
+            "status": "offline" if not (live and _pid_alive(int(live.get("pid") or 0)))
+            and str(hook.get("status") or "idle") in ("idle", "waiting", "running") else str(hook.get("status") or "idle"),
             "event": str(hook.get("event") or ""),
             "preview": str(hook.get("message") or ""),
             "remote_url": str(live.get("remote_url") or ""),
@@ -1189,6 +1507,8 @@ def discover_claude_sessions(tmux_panes: List[Dict[str, Any]], limit: int = 24) 
             "tmux_session": panes[0]["session"] if panes else "",
         }
 
+    if kinds != kinds_before:
+        _write_json_file(SESSION_KINDS_PATH, kinds)
     items = list(sessions_by_id.values())
     items.sort(key=lambda x: float(x.get("sort_ts") or 0), reverse=True)
     return items[:limit]
@@ -1203,7 +1523,12 @@ def load_groups() -> Dict[str, Any]:
     assignments = data.get("assignments") or {}
     if not isinstance(assignments, dict):
         assignments = {}
-    return {"groups": groups, "assignments": {str(k): str(v) for k, v in assignments.items() if str(v).strip()}}
+    hidden = [str(k) for k in (data.get("hidden") or []) if str(k).strip()]
+    return {
+        "groups": groups,
+        "assignments": {str(k): str(v) for k, v in assignments.items() if str(v).strip()},
+        "hidden": hidden,
+    }
 
 
 def update_groups(payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -1218,6 +1543,7 @@ def update_groups(payload: Dict[str, Any]) -> Dict[str, Any]:
             for k, v in (data.get("assignments") or {}).items()
             if isinstance(data.get("assignments"), dict) and str(v).strip()
         }
+        hidden: List[str] = [str(k) for k in (data.get("hidden") or []) if str(k).strip()]
 
         if action == "create_group":
             name = str(payload.get("name") or "").strip()[:60]
@@ -1237,8 +1563,15 @@ def update_groups(payload: Dict[str, Any]) -> Dict[str, Any]:
                     assignments[key] = grp
                 else:
                     assignments.pop(key, None)
+        elif action == "hide":
+            key = str(payload.get("key") or "").strip()
+            if key and key not in hidden:
+                hidden.append(key)
+        elif action == "unhide":
+            key = str(payload.get("key") or "").strip()
+            hidden = [k for k in hidden if k != key]
 
-        out = {"groups": groups, "assignments": assignments}
+        out = {"groups": groups, "assignments": assignments, "hidden": hidden}
         _write_json_file(GROUPS_PATH, out)
     return out
 
@@ -1253,6 +1586,7 @@ def update_gemini_report(payload: Dict[str, Any]) -> Dict[str, Any]:
     snippet = str(payload.get("snippet") or "").strip()[:4000]
     sidebar = payload.get("items") or []
 
+    prev_active_status = ""
     with _DASHBOARD_LOCK:
         existing = _read_json_file(GEMINI_REPORT_PATH, {})
         if not isinstance(existing, dict):
@@ -1260,9 +1594,11 @@ def update_gemini_report(payload: Dict[str, Any]) -> Dict[str, Any]:
         items_map: Dict[str, Dict[str, Any]] = existing.get("items") or {}
         if not isinstance(items_map, dict):
             items_map = {}
+        if active_id:
+            prev_active_status = str((items_map.get(active_id) or {}).get("status") or "")
 
         if isinstance(sidebar, list):
-            for idx, entry in enumerate(sidebar[:30]):
+            for idx, entry in enumerate(sidebar[:80]):
                 if not isinstance(entry, dict):
                     continue
                 cid = str(entry.get("id") or "").strip()
@@ -1271,11 +1607,25 @@ def update_gemini_report(payload: Dict[str, Any]) -> Dict[str, Any]:
                 if not cid:
                     continue
                 prev = items_map.get(cid) or {}
+                has_badge_info = "badge" in entry  # old userscript versions don't report it
+                badge = str(entry.get("badge") or "") if has_badge_info else str(prev.get("badge") or "")
+                status = prev.get("status") or "idle"
+                if not has_badge_info:
+                    pass
+                elif badge == "in-progress":
+                    status = "running"
+                elif badge == "needs-input":
+                    status = "waiting"
+                elif status in ("running", "waiting") and (now_epoch - float(prev.get("stream_ts") or 0)) > 15:
+                    status = "idle"
                 items_map[cid] = {
                     "id": cid,
                     "title": title or prev.get("title") or cid,
                     "url": url or prev.get("url") or f"https://gemini.google.com/app/{cid}",
-                    "status": "idle",
+                    "status": status,
+                    "badge": badge,
+                    "badge_ts": now_epoch if (badge and has_badge_info) else float(prev.get("badge_ts") or 0),
+                    "stream_ts": prev.get("stream_ts") or 0,
                     "snippet": prev.get("snippet") or "",
                     "updated_at": prev.get("updated_at") or now_iso,
                     "sort_ts": prev.get("sort_ts") or (now_epoch - idx * 0.001),
@@ -1288,6 +1638,9 @@ def update_gemini_report(payload: Dict[str, Any]) -> Dict[str, Any]:
                 "title": active_title or prev.get("title") or active_id,
                 "url": active_url or prev.get("url") or f"https://gemini.google.com/app/{active_id}",
                 "status": "running" if is_streaming else "idle",
+                "badge": prev.get("badge") or "",
+                "badge_ts": prev.get("badge_ts") or 0,
+                "stream_ts": now_epoch if is_streaming else (prev.get("stream_ts") or 0),
                 "snippet": snippet or prev.get("snippet") or "",
                 "updated_at": now_iso,
                 "sort_ts": now_epoch,
@@ -1298,9 +1651,31 @@ def update_gemini_report(payload: Dict[str, Any]) -> Dict[str, Any]:
             items_map.items(),
             key=lambda kv: float(kv[1].get("sort_ts") or 0),
             reverse=True,
-        )[:40]
+        )[:80]
         saved = {"updated_at": now_iso, "items": dict(sorted_items)}
         _write_json_file(GEMINI_REPORT_PATH, saved)
+    # Sidebar status badges are authoritative for chats you are not currently viewing:
+    #   needs-input -> red, unread (finished, not yet viewed) -> yellow; badge gone -> clear.
+    if isinstance(sidebar, list):
+        for entry in sidebar[:80]:
+            if not isinstance(entry, dict) or not str(entry.get("id") or "").strip() or "badge" not in entry:
+                continue
+            akey = f"gemini:{str(entry['id']).strip()}"
+            badge = str(entry.get("badge") or "")
+            if badge == "needs-input":
+                attention_set(akey, "gemini", "red", reason="sidebar:needs-input")
+            elif badge == "unread":
+                attention_set(akey, "gemini", "yellow", reason="sidebar:unread")
+            elif badge == "in-progress":
+                # You replied (chat is generating again): no longer waiting on you.
+                attention_clear(akey)
+            # Badge simply gone = you opened/read it, NOT that you answered: keep the mark
+            # until you reply (in-progress) or press 已讀, same as Claude sessions.
+    if active_id:
+        if is_streaming:
+            attention_clear(f"gemini:{active_id}")
+        elif prev_active_status == "running":
+            attention_set(f"gemini:{active_id}", "gemini", "yellow", reason="Gemini 回覆完成")
     return saved
 
 
@@ -1317,7 +1692,8 @@ def discover_gemini_items() -> List[Dict[str, Any]]:
             continue
         copy_item = dict(item)
         # If streaming status is older than 90s without heartbeat, decay to idle
-        if copy_item.get("status") == "running" and (now_epoch - float(copy_item.get("sort_ts") or 0)) > 90:
+        last_seen = max(float(copy_item.get("sort_ts") or 0), float(copy_item.get("badge_ts") or 0))
+        if copy_item.get("status") == "running" and (now_epoch - last_seen) > 90:
             copy_item["status"] = "idle"
         items.append(copy_item)
     items.sort(key=lambda x: float(x.get("sort_ts") or 0), reverse=True)
@@ -1424,7 +1800,7 @@ def render_agy_reader_html(cid: str, archive_dir: Optional[Path]) -> Optional[st
     except Exception:
         return None
     title = resolve_title(info, "")
-    conv_url = _agy_conversation_url(cid)
+    conv_url = _agy_conversation_url(cid, info.source or "")
     return _render_reader_html(
         title,
         f"Antigravity ({info.source}) · {cid}",
@@ -1447,12 +1823,418 @@ def render_gemini_reader_html(chat_id: str) -> Optional[str]:
     return None
 
 
+# ---------------------------------------------------------------------------
+# Attention ("waiting on me") store + notifier
+# red = blocked on permission/approval, yellow = turn finished / idle awaiting next prompt
+# ---------------------------------------------------------------------------
+
+_ATTN_EXPIRE = {"red": 24 * 3600, "yellow": 12 * 3600}
+
+NOTIFY_DEFAULTS: Dict[str, Any] = {
+    "mac_notify": True,
+    "mac_levels": ["red"],
+    "telegram_bot_token": "",
+    "telegram_chat_id": "",
+    "escalate_levels": ["red"],
+    "escalate_after_min": 5,
+    "repeat_every_min": 15,
+    "max_repeats": 3,
+    "quiet_hours": ["00:00", "07:00"],
+}
+
+
+def load_notify_config() -> Dict[str, Any]:
+    cfg = dict(NOTIFY_DEFAULTS)
+    data = _read_json_file(NOTIFY_CONFIG_PATH, {})
+    if isinstance(data, dict):
+        cfg.update({k: v for k, v in data.items() if k in NOTIFY_DEFAULTS})
+    return cfg
+
+
+def _attn_load() -> Dict[str, Dict[str, Any]]:
+    data = _read_json_file(ATTENTION_PATH, {})
+    return data if isinstance(data, dict) else {}
+
+
+def attention_set(key: str, kind: str, level: str, account: str = "", reason: str = "",
+                  transcript_path: str = "") -> None:
+    now = datetime.now(timezone.utc).timestamp()
+    with _ATTN_LOCK:
+        data = _attn_load()
+        cur = data.get(key)
+        if cur and not cur.get("acked") and cur.get("level") == level:
+            cur["reason"] = reason or cur.get("reason", "")
+        else:
+            keep_since = (
+                cur and not cur.get("acked") and cur.get("level") == "yellow" and level == "red"
+            )
+            data[key] = {
+                "key": key, "kind": kind, "level": level, "account": account,
+                "reason": reason, "transcript_path": transcript_path,
+                "since": float(cur["since"]) if keep_since else now,
+                "acked": False, "snooze_until": 0.0,
+                "mac_notified": False, "notified_at": 0.0, "notify_count": 0,
+            }
+        _write_json_file(ATTENTION_PATH, data)
+
+
+def attention_clear(key: str, only_reason_prefix: str = "") -> None:
+    with _ATTN_LOCK:
+        data = _attn_load()
+        if key in data:
+            if only_reason_prefix and not str(data[key].get("reason") or "").startswith(only_reason_prefix):
+                return
+            del data[key]
+            _write_json_file(ATTENTION_PATH, data)
+
+
+def attention_action(key: str, action: str, minutes: float = 30) -> bool:
+    with _ATTN_LOCK:
+        data = _attn_load()
+        rec = data.get(key)
+        if not rec:
+            return False
+        if action == "ack":
+            del data[key]
+        elif action == "snooze":
+            rec["snooze_until"] = datetime.now(timezone.utc).timestamp() + max(1.0, minutes) * 60
+        else:
+            return False
+        _write_json_file(ATTENTION_PATH, data)
+    return True
+
+
+def attention_list() -> List[Dict[str, Any]]:
+    """Active attention records; also prunes expired / self-resolved ones."""
+    now = datetime.now(timezone.utc).timestamp()
+    out: List[Dict[str, Any]] = []
+    with _ATTN_LOCK:
+        data = _attn_load()
+        changed = False
+        for key in list(data.keys()):
+            rec = data[key]
+            drop = now - float(rec.get("since") or 0) > _ATTN_EXPIRE.get(rec.get("level"), 43200)
+            tp = rec.get("transcript_path") or ""
+            if not drop and rec.get("kind") == "claude" and rec.get("level") == "red" and tp:
+                try:
+                    # Transcript written after the prompt appeared => approval was given.
+                    if Path(tp).stat().st_mtime > float(rec.get("since") or 0) + 3:
+                        drop = True
+                except OSError:
+                    pass
+            if drop:
+                del data[key]
+                changed = True
+        if changed:
+            _write_json_file(ATTENTION_PATH, data)
+        for rec in data.values():
+            item = dict(rec)
+            item["snoozed"] = float(rec.get("snooze_until") or 0) > now
+            out.append(item)
+    out.sort(key=lambda r: (0 if r["level"] == "red" else 1, float(r.get("since") or 0)))
+    return out
+
+
+def _in_quiet_hours(cfg: Dict[str, Any]) -> bool:
+    try:
+        start, end = cfg.get("quiet_hours") or ["00:00", "07:00"]
+        now_t = datetime.now(TZ_UTC8).strftime("%H:%M")
+        if start <= end:
+            return start <= now_t < end
+        return now_t >= start or now_t < end
+    except Exception:
+        return False
+
+
+def zen_tabs(max_age: float = 3.0) -> tuple[bool, List[Dict[str, Any]]]:
+    """Open browser tabs via the local Zen Tabs Bridge (short cache; fails soft)."""
+    now = datetime.now(timezone.utc).timestamp()
+    if now - float(_ZEN_TABS_CACHE["ts"]) < max_age:
+        return bool(_ZEN_TABS_CACHE["ok"]), list(_ZEN_TABS_CACHE["tabs"])
+    ok, tabs = False, []
+    try:
+        with urllib.request.urlopen(f"{ZEN_BRIDGE_URL}/tabs", timeout=1.5) as resp:
+            tabs = json.loads(resp.read().decode("utf-8")).get("tabs") or []
+            ok = True
+    except Exception:
+        pass
+    _ZEN_TABS_CACHE.update({"ts": now, "ok": ok, "tabs": tabs})
+    return ok, tabs
+
+
+def _tab_matches(tabs: List[Dict[str, Any]], needle: str) -> List[Dict[str, Any]]:
+    if len(needle or "") < 8:
+        return []
+    out = []
+    for t in tabs:
+        url = str(t.get("url") or "")
+        if needle in url or needle in urllib.parse.unquote(url):
+            out.append(t)
+    return out
+
+
+def close_browser_tabs(needles: List[str]) -> Dict[str, Any]:
+    """Close tabs whose URL contains any needle. Restricted to Antigravity / Gemini / Claude hosts."""
+    ok, tabs = zen_tabs(max_age=0)
+    if not ok:
+        return {"ok": False, "closed": 0, "error": "bridge unavailable"}
+    to_close: Dict[int, Dict[str, Any]] = {}
+    for needle in needles:
+        for t in _tab_matches(tabs, str(needle)):
+            host = urllib.parse.urlparse(str(t.get("url") or "")).hostname or ""
+            if host in TAB_HOST_ALLOWLIST:
+                to_close[int(t["id"])] = t
+    closed = 0
+    for tid in to_close:
+        try:
+            req = urllib.request.Request(f"{ZEN_BRIDGE_URL}/tabs/{tid}", method="DELETE")
+            with urllib.request.urlopen(req, timeout=3) as resp:
+                closed += 1 if resp.status == 200 else 0
+        except Exception:
+            continue
+    _ZEN_TABS_CACHE["ts"] = 0.0
+    return {"ok": True, "closed": closed}
+
+
+def focus_browser_tab(needle: str) -> Dict[str, Any]:
+    """Ask the local Zen Tabs Bridge (browser extension + localhost bridge) to focus an already-open
+    tab whose URL contains `needle`. Returns {"found": bool}; any failure just means "open a new tab"."""
+    needle = (needle or "").strip()
+    if len(needle) < 8:
+        return {"ok": False, "found": False, "error": "needle too short"}
+    try:
+        with urllib.request.urlopen(f"{ZEN_BRIDGE_URL}/tabs", timeout=3) as resp:
+            tabs = json.loads(resp.read().decode("utf-8")).get("tabs") or []
+    except Exception as exc:
+        return {"ok": False, "found": False, "error": f"bridge unavailable ({type(exc).__name__})"}
+    hits = [
+        t for t in tabs
+        if needle in str(t.get("url") or "") or needle in urllib.parse.unquote(str(t.get("url") or ""))
+    ]
+    if not hits:
+        return {"ok": True, "found": False}
+    tab = next((t for t in hits if t.get("active")), hits[0])
+    try:
+        req = urllib.request.Request(
+            f"{ZEN_BRIDGE_URL}/tabs/{int(tab['id'])}/focus?windowId={int(tab.get('windowId') or 0)}",
+            data=b"", method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            ok = resp.status == 200
+    except Exception as exc:
+        return {"ok": False, "found": True, "error": f"focus failed ({type(exc).__name__})"}
+    return {"ok": ok, "found": ok, "matches": len(hits)}
+
+
+def send_telegram(cfg: Dict[str, Any], text: str) -> tuple[bool, str]:
+    token = str(cfg.get("telegram_bot_token") or "").strip()
+    chat_id = str(cfg.get("telegram_chat_id") or "").strip()
+    if not token or not chat_id:
+        return False, "telegram_bot_token / telegram_chat_id not configured"
+    req = urllib.request.Request(
+        f"https://api.telegram.org/bot{token}/sendMessage",
+        data=json.dumps({"chat_id": chat_id, "text": text, "disable_web_page_preview": True}).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            return resp.status == 200, f"HTTP {resp.status}"
+    except Exception as exc:
+        return False, type(exc).__name__
+
+
+def send_mac_notification(title: str, body: str) -> None:
+    if sys.platform != "darwin":
+        return
+    esc = lambda t: t.replace("\\", "\\\\").replace('"', '\\"')
+    try:
+        subprocess.run(
+            ["osascript", "-e", f'display notification "{esc(body)}" with title "{esc(title)}" sound name "Glass"'],
+            timeout=5, capture_output=True,
+        )
+    except Exception:
+        pass
+
+
+def _attention_summary(items: List[Dict[str, Any]]) -> str:
+    red = sum(1 for r in items if r["level"] == "red")
+    yellow = len(items) - red
+    parts = []
+    if red:
+        parts.append(f"🔴 {red} 條等你授權／確認")
+    if yellow:
+        parts.append(f"🟡 {yellow} 條已跑完待回應")
+    return "、".join(parts)
+
+
+def attention_notify_tick() -> None:
+    cfg = load_notify_config()
+    now = datetime.now(timezone.utc).timestamp()
+    quiet = _in_quiet_hours(cfg)
+    archived_keys = set()
+    try:
+        archived_keys |= {f"agy:{cid}" for cid, r in _agy_annotations().items() if r.get("archived")}
+        archived_keys |= {f"claude:{sid}" for sid, r in _claude_desktop_sessions().items() if r.get("archived")}
+    except Exception:
+        pass
+    active = [r for r in attention_list() if not r["snoozed"] and r["key"] not in archived_keys]
+    if not active:
+        return
+    mac_due: List[Dict[str, Any]] = []
+    tg_due: List[Dict[str, Any]] = []
+    for r in active:
+        if cfg.get("mac_notify") and r["level"] in (cfg.get("mac_levels") or []) and not r.get("mac_notified"):
+            mac_due.append(r)
+        if (
+            r["level"] in (cfg.get("escalate_levels") or [])
+            and now - float(r["since"]) >= float(cfg["escalate_after_min"]) * 60
+            and int(r.get("notify_count") or 0) < 1 + int(cfg["max_repeats"])
+            and (not r.get("notified_at") or now - float(r["notified_at"]) >= float(cfg["repeat_every_min"]) * 60)
+        ):
+            tg_due.append(r)
+    if quiet or not (mac_due or tg_due):
+        return
+    sent_mac = bool(mac_due)
+    if mac_due:
+        send_mac_notification("Agent Dashboard", _attention_summary(mac_due))
+    sent_tg = False
+    if tg_due:
+        longest = int((now - min(float(r["since"]) for r in tg_due)) / 60)
+        text = f"Agent Dashboard：{_attention_summary(active)}（最久已等 {longest} 分）。請開 Tailscale 進看板處理。"
+        sent_tg, _ = send_telegram(cfg, text)
+    with _ATTN_LOCK:
+        data = _attn_load()
+        for r in mac_due:
+            if sent_mac and r["key"] in data:
+                data[r["key"]]["mac_notified"] = True
+        for r in tg_due:
+            if sent_tg and r["key"] in data:
+                data[r["key"]]["notified_at"] = now
+                data[r["key"]]["notify_count"] = int(data[r["key"]].get("notify_count") or 0) + 1
+        _write_json_file(ATTENTION_PATH, data)
+
+
+def agy_activity_map(max_age: float = 3.0) -> Dict[str, float]:
+    """cid -> last write time of its conversation DB / WAL under ~/.gemini/*/conversations (no credentials needed)."""
+    now = datetime.now(timezone.utc).timestamp()
+    if now - float(_AGY_ACT_CACHE["ts"]) < max_age:
+        return dict(_AGY_ACT_CACHE["map"])
+    out: Dict[str, float] = {}
+    for f in (Path.home() / ".gemini").glob("*/conversations/*.db*"):
+        try:
+            mt = f.stat().st_mtime
+        except OSError:
+            continue
+        cid = f.name.split(".db", 1)[0]
+        if mt > out.get(cid, 0.0):
+            out[cid] = mt
+    _AGY_ACT_CACHE.update({"ts": now, "map": out})
+    return dict(out)
+
+
+def agy_file_active(cid: str) -> bool:
+    mt = agy_activity_map().get(cid, 0.0)
+    return (datetime.now(timezone.utc).timestamp() - mt) < AGY_ACTIVE_SECS
+
+
+def attention_agy_poll() -> None:
+    ok, states = fetch_agy_live_states()
+    if not ok:
+        # Fallback without the language server: infer from conversation file activity.
+        now = datetime.now(timezone.utc).timestamp()
+        archived = {c for c, r in _agy_annotations().items() if r.get("archived")}
+        for cid, mt in agy_activity_map(max_age=0).items():
+            if now - mt > 3600 or cid in archived:
+                _AGY_FILE_ACTIVE.pop(cid, None)
+                continue
+            active = (now - mt) < AGY_ACTIVE_SECS
+            prev = _AGY_FILE_ACTIVE.get(cid)
+            if active:
+                attention_clear(f"agy:{cid}")
+            elif prev is True:
+                attention_set(f"agy:{cid}", "agy", "yellow", reason="Antigravity 停止寫入（推測已完成）")
+            _AGY_FILE_ACTIVE[cid] = active
+        return
+    for cid, st in states.items():
+        rs = str(st.get("runState") or "")
+        prev = _AGY_PREV_RUN.get(cid)
+        if rs == "RUN_STATE_RUNNING":
+            attention_clear(f"agy:{cid}")
+        elif rs == "RUN_STATE_IDLE" and prev == "RUN_STATE_RUNNING":
+            attention_set(f"agy:{cid}", "agy", "yellow", reason="Antigravity 回覆完成")
+        _AGY_PREV_RUN[cid] = rs
+
+
+def start_attention_threads() -> None:
+    def agy_loop() -> None:
+        while True:
+            try:
+                attention_agy_poll()
+            except Exception:
+                pass
+            threading.Event().wait(6)
+
+    def notify_loop() -> None:
+        while True:
+            try:
+                attention_notify_tick()
+            except Exception:
+                pass
+            threading.Event().wait(20)
+
+    threading.Thread(target=agy_loop, daemon=True, name="attn-agy").start()
+    threading.Thread(target=notify_loop, daemon=True, name="attn-notify").start()
+
+
+def run_notify_test() -> int:
+    cfg = load_notify_config()
+    send_mac_notification("Agent Dashboard", "測試：macOS 通知（若沒看到，請見說明）")
+    print("已送出 macOS 測試通知。")
+    token = str(cfg.get("telegram_bot_token") or "").strip()
+    if not token:
+        print(f"尚未設定 telegram_bot_token。請在 {NOTIFY_CONFIG_PATH} 寫入：")
+        print('  {"telegram_bot_token": "<BotFather 給的 token>"}')
+        print("然後對你的 bot 傳一則任意訊息，再重新執行本指令（會自動抓 chat_id）。")
+        return 1
+    if not str(cfg.get("telegram_chat_id") or "").strip():
+        try:
+            with urllib.request.urlopen(f"https://api.telegram.org/bot{token}/getUpdates", timeout=8) as resp:
+                updates = json.loads(resp.read().decode("utf-8")).get("result") or []
+        except Exception as exc:
+            print(f"getUpdates 失敗：{type(exc).__name__}")
+            return 1
+        chat_ids = [
+            (u.get("message") or {}).get("chat", {}).get("id")
+            for u in updates if (u.get("message") or {}).get("chat")
+        ]
+        if not chat_ids:
+            print("找不到 chat_id：請先在 Telegram 對你的 bot 傳一則訊息，再重跑。")
+            return 1
+        saved = _read_json_file(NOTIFY_CONFIG_PATH, {})
+        if not isinstance(saved, dict):
+            saved = {}
+        saved["telegram_chat_id"] = str(chat_ids[-1])
+        _write_json_file(NOTIFY_CONFIG_PATH, saved)
+        cfg["telegram_chat_id"] = saved["telegram_chat_id"]
+        print("已寫入 chat_id。")
+    ok, info = send_telegram(cfg, "Agent Dashboard 測試：推播通道正常 ✅")
+    print("Telegram 測試", "成功" if ok else f"失敗（{info}）")
+    return 0 if ok else 1
+
+
 def build_dashboard_payload() -> Dict[str, Any]:
     groups_data = load_groups()
     assignments = groups_data["assignments"]
+    hidden_set = set(groups_data.get("hidden") or [])
     ls_connected, live_states = fetch_agy_live_states()
+    ann_all = _agy_annotations()
+    ann_titles = {cid: r["title"] for cid, r in ann_all.items() if r.get("title")}
     agy_items: List[Dict[str, Any]] = []
-    for c in discover_conversations()[:24]:
+    seen_agy: set = set()
+    for c in discover_conversations()[:60]:
+        if ls_connected and c.conversation_id not in live_states:
+            continue
         live = live_states.get(c.conversation_id) or {}
         run_state = live.get("runState") or ""
         if run_state == "RUN_STATE_RUNNING":
@@ -1461,9 +2243,12 @@ def build_dashboard_payload() -> Dict[str, Any]:
             status = "waiting"
         elif run_state == "RUN_STATE_IDLE":
             status = "idle"
+        elif not ls_connected and agy_file_active(c.conversation_id):
+            status = "running"
         else:
             status = "idle"
-        title = resolve_title(c, live.get("title") or "")
+        seen_agy.add(c.conversation_id)
+        title = resolve_title(c, live.get("title") or ann_titles.get(c.conversation_id, ""))
         updated = _iso_to_utc8(live.get("updateTime") or c.last_modified_time)
         item_key = f"agy:{c.conversation_id}"
         agy_items.append(
@@ -1478,9 +2263,52 @@ def build_dashboard_payload() -> Dict[str, Any]:
                 "run_state": run_state or "UNKNOWN",
                 "tags": live.get("tags") or [],
                 "group_id": live.get("groupId") or "",
-                "url": _agy_conversation_url(c.conversation_id),
+                "url": _agy_conversation_url(c.conversation_id, c.source or ""),
                 "updated_at": updated,
                 "step_count": c.step_count,
+                "archived": bool((ann_all.get(c.conversation_id) or {}).get("archived")),
+                "hidden": item_key in hidden_set,
+            }
+        )
+        if len(agy_items) >= 24:
+            break
+
+    # Conversations known to the language server / annotations but absent from summaries DB
+    # (typically Antigravity CLI sessions): show them with annotation titles.
+    extra_ids: List[str] = list(live_states.keys()) if ls_connected else []
+    if not ls_connected:
+        recent = []
+        for dbf in (Path.home() / ".gemini").glob("*/conversations/*.db"):
+            try:
+                recent.append((dbf.stat().st_mtime, dbf.stem))
+            except OSError:
+                continue
+        recent.sort(reverse=True)
+        extra_ids = [cid for mt, cid in recent[:30] if mt > datetime.now().timestamp() - 7 * 86400]
+    for cid in extra_ids:
+        if cid in seen_agy or len(agy_items) >= 36:
+            continue
+        live = live_states.get(cid) or {}
+        run_state = live.get("runState") or ""
+        item_key = f"agy:{cid}"
+        title = ann_titles.get(cid) or live.get("title") or cid[:8]
+        agy_items.append(
+            {
+                "id": cid,
+                "key": item_key,
+                "group": assignments.get(item_key, ""),
+                "title": title,
+                "preview": (live.get("summary") or "")[:140],
+                "source": "antigravity-cli",
+                "status": "running" if (run_state == "RUN_STATE_RUNNING" or (not ls_connected and agy_file_active(cid))) else "idle",
+                "run_state": run_state or "UNKNOWN",
+                "tags": live.get("tags") or [],
+                "group_id": live.get("groupId") or "",
+                "url": _agy_conversation_url(cid, "antigravity-cli"),
+                "updated_at": _iso_to_utc8(live.get("updateTime") or "") if live.get("updateTime") else "",
+                "step_count": 0,
+                "archived": bool((ann_all.get(cid) or {}).get("archived")),
+                "hidden": item_key in hidden_set,
             }
         )
 
@@ -1489,21 +2317,46 @@ def build_dashboard_payload() -> Dict[str, Any]:
         tkey = f"tmux:{p['session']}"
         p["key"] = tkey
         p["group"] = assignments.get(tkey, "")
+        p["hidden"] = tkey in hidden_set
 
     claude_items = discover_claude_sessions(tmux_panes)
     for ci in claude_items:
         ckey = f"claude:{ci['id']}"
         ci["key"] = ckey
         ci["group"] = assignments.get(ckey, "")
+        ci["hidden"] = ckey in hidden_set
 
     gemini_items = discover_gemini_items()
     for gi in gemini_items:
         gkey = f"gemini:{gi['id']}"
         gi["key"] = gkey
         gi["group"] = assignments.get(gkey, "")
+        gi["hidden"] = gkey in hidden_set
 
+    zen_ok, zen_list = zen_tabs()
+    if zen_ok:
+        for it in agy_items:
+            it["tab_needle"] = it["id"]
+        for it in gemini_items:
+            if "/app/" in str(it.get("url") or ""):
+                it["tab_needle"] = it["id"]
+        for it in claude_items:
+            if it.get("remote_url"):
+                it["tab_needle"] = str(it["remote_url"]).rsplit("/", 1)[-1]
+        for it in [*agy_items, *gemini_items, *claude_items]:
+            it["tab_open"] = len(_tab_matches(zen_list, it.get("tab_needle", "")))
+
+    bases = _load_agy_remote_bases().get("by_source") or {}
+    agy_new = bases.get("CLI") or bases.get("antigravity-cli") or next(iter(bases.values()), "") or "https://antigravity.google.com/"
     return {
         "generated_at": datetime.now(TZ_UTC8).strftime("%Y-%m-%d %H:%M:%S"),
+        "new_urls": {
+            "claude": "https://claude.ai/code",
+            "gemini": "https://gemini.google.com/app",
+            "gemini_task": "https://gemini.google.com/app#agy-mode=task",
+            "agy": agy_new,
+        },
+        "zen_available": zen_ok,
         "ls_connected": ls_connected,
         "tmux_available": _find_tmux_bin() is not None,
         "groups": groups_data["groups"],
@@ -1511,6 +2364,7 @@ def build_dashboard_payload() -> Dict[str, Any]:
         "claude": claude_items,
         "gemini": gemini_items,
         "tmux": tmux_panes,
+        "attention": attention_list(),
     }
 
 
@@ -1722,7 +2576,7 @@ USERSCRIPT_JS = r"""
 // ==UserScript==
 // @name         Agy Remote Local Markdown Exporter
 // @namespace    http://127.0.0.1:18765/
-// @version      1.0.11
+// @version      1.0.12
 // @updateURL    http://127.0.0.1:18765/agy-remote-export.user.js
 // @downloadURL  http://127.0.0.1:18765/agy-remote-export.user.js
 // @description  Add Download .md buttons above #antigravity.agentSidePanelInputBox (including split panes & archived chats) on Antigravity Remote that export from local agy-export server.
@@ -1825,6 +2679,8 @@ USERSCRIPT_JS = r"""
       if (title) qs.set("title", title);
       if (window.location.pathname.startsWith("/r/")) {
         qs.set("remote_base", `${window.location.origin}${window.location.pathname}`);
+        const pParam = new URLSearchParams(window.location.search).get("p") || "";
+        if (pParam) qs.set("remote_p", pParam);
       }
       GM_xmlhttpRequest({
         method: "GET",
@@ -2297,12 +3153,15 @@ DASHBOARD_HTML = """<!doctype html>
   .card.status-idle { border-left: 4px solid var(--idle-fg); }
   .card-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
   .card-title-wrap { display: flex; align-items: flex-start; gap: 7px; min-width: 0; }
-  .kind-icon { width: 18px; height: 18px; flex-shrink: 0; margin-top: 1px; display: inline-flex; align-items: center; justify-content: center; border-radius: 5px; }
+  .kind-img { width: 32px; height: 32px; flex-shrink: 0; border-radius: 8px; }
+  .kind-icon { width: 32px; height: 32px; flex-shrink: 0; margin-top: 1px; display: inline-flex; align-items: center; justify-content: center; border-radius: 5px; }
   .card-title { font-weight: 600; font-size: 14px; line-height: 1.35; word-break: break-word; }
   .badge { font-size: 11px; font-weight: 600; padding: 2px 7px; border-radius: 999px; white-space: nowrap; }
   .badge.running { background: var(--run-bg); color: var(--run-fg); }
   .badge.waiting { background: var(--wait-bg); color: var(--wait-fg); }
   .badge.idle { background: var(--idle-bg); color: var(--idle-fg); }
+  .badge.offline { background: rgba(148,163,184,0.16); color: var(--muted); }
+  .card.status-offline { border-left: 4px solid var(--muted); opacity: 0.85; }
   .badge.ended { background: rgba(148,163,184,0.16); color: var(--muted); }
   .meta { font-size: 12px; color: var(--muted); display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
   .tag { font-size: 11px; padding: 1px 6px; border-radius: 6px; background: rgba(148,163,184,0.14); color: var(--text); }
@@ -2317,6 +3176,13 @@ DASHBOARD_HTML = """<!doctype html>
   .dlg-body { padding: 12px 14px; overflow: auto; max-height: calc(82vh - 52px); }
   pre.term { margin: 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; line-height: 1.45; white-space: pre-wrap; word-break: break-word; }
   .empty { color: var(--muted); font-size: 13px; padding: 18px 0; }
+  .att-wrap { border: 1px solid #ef4444; background: rgba(239,68,68,0.07); border-radius: 12px; padding: 10px 12px; margin-bottom: 16px; }
+  .att-wrap .section-title { margin-top: 0; color: #ef4444; }
+  .att-item.snoozed { opacity: 0.55; }
+  .att-bar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; font-size: 12px; margin: 0 0 6px; }
+  .att-bar .lvl-red { color: #ef4444; font-weight: 700; }
+  .att-bar .lvl-yellow { color: var(--wait-fg); font-weight: 600; }
+  .att-bar button { font-size: 12px; padding: 3px 8px; }
 </style>
 </head>
 <body>
@@ -2325,7 +3191,14 @@ DASHBOARD_HTML = """<!doctype html>
     <h1><span>📊</span> Unified Agent Dashboard</h1>
     <div class="pills" id="summary-pills"></div>
     <div class="pills">
+      <span class="pills" title="開全新對話（在新分頁）">
+        <a class="btn" id="new-claude" href="https://claude.ai/code" target="_blank" rel="noopener"><img src="/icons/claude.png" width="16" height="16" alt="" style="margin-right:5px;border-radius:4px;" onerror="this.style.display='none'" />＋ CC</a>
+        <a class="btn" id="new-gemini" href="https://gemini.google.com/app" target="_blank" rel="noopener"><img src="/icons/gemini.png" width="16" height="16" alt="" style="margin-right:5px;border-radius:4px;" onerror="this.style.display='none'" />＋ G</a>
+        <a class="btn" id="new-gemini-task" href="https://gemini.google.com/app#agy-mode=task" target="_blank" rel="noopener" title="需要 Gemini 油猴子腳本 1.4.0 以上，開啟後自動切到「任務」"><img src="/icons/gemini.png" width="16" height="16" alt="" style="margin-right:5px;border-radius:4px;" onerror="this.style.display='none'" />＋ G 任務</a>
+        <a class="btn" id="new-agy" href="https://antigravity.google.com/" target="_blank" rel="noopener"><img src="/icons/agy.png" width="16" height="16" alt="" style="margin-right:5px;border-radius:4px;" onerror="this.style.display='none'" />＋ Agy</a>
+      </span>
       <button id="btn-new-group">+ 新分組</button>
+      <button id="btn-close-stale" style="display:none" title="關閉已封存或已隱藏對話在瀏覽器裡還開著的分頁"></button>
       <button id="btn-refresh">🔄 刷新</button>
       <label style="font-size:12px;display:flex;align-items:center;gap:4px;cursor:pointer;">
         <input type="checkbox" id="opt-auto" checked /> 5s 自動更新
@@ -2350,6 +3223,7 @@ DASHBOARD_HTML = """<!doctype html>
       <option value="running">執行中</option>
       <option value="waiting">待確認</option>
       <option value="idle">閒置</option>
+      <option value="offline">離線</option>
     </select>
     <select id="f-source">
       <option value="all">全部來源</option>
@@ -2360,6 +3234,9 @@ DASHBOARD_HTML = """<!doctype html>
       <option value="gemini">Gemini 網頁</option>
       <option value="tmux">tmux panes</option>
     </select>
+    <label style="font-size:12px;display:flex;align-items:center;gap:4px;cursor:pointer;">
+      <input type="checkbox" id="opt-hidden" /> 顯示已隱藏／封存
+    </label>
   </div>
 </header>
 <main id="content"><div class="empty">載入中...</div></main>
@@ -2384,6 +3261,7 @@ const elView = document.getElementById("f-view");
 const elSort = document.getElementById("f-sort");
 const elStatus = document.getElementById("f-status");
 const elSource = document.getElementById("f-source");
+const elHidden = document.getElementById("opt-hidden");
 const elAuto = document.getElementById("opt-auto");
 const dlg = document.getElementById("dlg");
 const dlgTitle = document.getElementById("dlg-title");
@@ -2402,18 +3280,15 @@ function statusLabel(st) {
   if (st === "running") return "執行中";
   if (st === "waiting") return "待確認";
   if (st === "ended") return "已結束";
+  if (st === "offline") return "離線";
   return "閒置";
 }
 
 function kindIconHtml(kind) {
-  if (kind === "claude") {
-    return `<span class="kind-icon" title="Claude Code" style="background:rgba(217,119,87,0.18);color:#d97757;"><svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2l1.8 6.2L20 6.8l-4.2 5.2L21 15l-6.4.8L16 22l-4-4.8L8 22l1.4-6.2L3 15l5.2-3L4 6.8l6.2 1.4z"/></svg></span>`;
-  }
-  if (kind === "gemini") {
-    return `<span class="kind-icon" title="Gemini" style="background:rgba(96,165,250,0.18);color:#60a5fa;"><svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2c.6 5.2 4.8 9.4 10 10-5.2.6-9.4 4.8-10 10-.6-5.2-4.8-9.4-10-10 5.2-.6 9.4-4.8 10-10z"/></svg></span>`;
-  }
-  if (kind === "agy") {
-    return `<span class="kind-icon" title="Antigravity" style="background:rgba(56,189,248,0.18);color:#38bdf8;"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 16-7-4-7 4 7-16z"/></svg></span>`;
+  const imgs = {claude: ["claude.png", "Claude Code"], gemini: ["gemini.png", "Gemini"], agy: ["agy.png", "Antigravity"]};
+  if (imgs[kind]) {
+    const [file, label] = imgs[kind];
+    return `<img class="kind-img" src="/icons/${file}" alt="${label}" title="${label}" onerror="this.style.display='none'" />`;
   }
   return `<span class="kind-icon" title="tmux" style="background:rgba(74,222,128,0.16);color:#4ade80;"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg></span>`;
 }
@@ -2438,7 +3313,11 @@ function renderCard(item, kind) {
     (item.tags || []).forEach(t => { tagsHtml += `<span class="tag">#${esc(t)}</span>`; });
     viewUrl = `/view/agy/${encodeURIComponent(item.id)}`;
   } else if (kind === "claude") {
-    tagsHtml += `<span class="tag">Claude: ${esc(item.account)}</span>`;
+    const kindLbl = {desktop: "🖥 桌面", rc: "📡 RC", cli: "⌨ 終端機"}[item.kind] || "";
+    const basisLbl = {desktop: "依桌面 app 紀錄", rule: "依規則推測", "session-owner": "依對話記錄（共用登入，可能不準）", manual: "你手動指定", tag: "開啟時的帳戶標籤"}[item.owner_basis] || "未知";
+    tagsHtml += `<span class="tag" style="cursor:pointer" data-owner-sid="${esc(item.id)}" data-owner-cur="${esc(item.owner || "")}" title="${esc(basisLbl)}｜點擊可手動指定帳戶">Claude: ${esc(item.owner || "帳戶未知")}${item.owner_basis === "rule" ? "（推測）" : ""}</span>`;
+    if (kindLbl) tagsHtml += `<span class="tag">${kindLbl}</span>`;
+    if (item.title && item.project) tagsHtml += `<span class="tag">📁 ${esc(item.project)}</span>`;
     if (item.tmux_session) tagsHtml += `<span class="tag">tmux: ${esc(item.tmux_session)}</span>`;
     if (item.remote_url) tagsHtml += `<span class="tag">Remote</span>`;
     viewUrl = `/view/claude/${encodeURIComponent(item.account)}/${encodeURIComponent(item.id)}`;
@@ -2456,27 +3335,30 @@ function renderCard(item, kind) {
   if (kind === "agy") {
     const agyUrl = item.url || "https://antigravity.google.com/";
     const agyDirect = agyUrl.includes("?p=c/");
-    actionsHtml += `<a class="btn" href="${esc(agyUrl)}" target="_blank" rel="noopener">${agyDirect ? "↗ Antigravity" : "❌ ↗ Antigravity"}</a>`;
+    actionsHtml += `<a class="btn" data-focus="${esc(item.id)}" href="${esc(agyUrl)}" target="_blank" rel="noopener">${item.tab_open ? "↗ 切到分頁" : (agyDirect ? "↗ Antigravity" : "❌ ↗ Antigravity")}</a>`;
   }
   if (kind === "claude") {
     const claudeUrl = item.remote_url || "https://claude.ai/code";
-    const claudeLbl = item.remote_url ? "↗ Remote 網頁" : "❌ ↗ Claude Code";
-    actionsHtml += `<a class="btn" href="${esc(claudeUrl)}" target="_blank" rel="noopener">${claudeLbl}</a>`;
+    const claudeLbl = item.remote_url ? (item.tab_open ? "↗ 切到分頁" : (item.status === "offline" ? "↗ 從 Web 喚醒" : "↗ Remote 網頁")) : "❌ ↗ Claude Code";
+    const claudeNeedle = item.remote_url ? item.remote_url.split("/").pop() : "";
+    actionsHtml += `<a class="btn" ${claudeNeedle ? `data-focus="${esc(claudeNeedle)}"` : ""} href="${esc(claudeUrl)}" target="_blank" rel="noopener">${claudeLbl}</a>`;
   }
   if (kind === "gemini") {
     const gemUrl = item.url || "";
     const gemDirect = gemUrl.includes("/app/");
-    actionsHtml += `<a class="btn" href="${esc(gemUrl || "https://gemini.google.com/")}" target="_blank" rel="noopener">${gemDirect ? "↗ Gemini" : "❌ ↗ Gemini"}</a>`;
+    actionsHtml += `<a class="btn" ${gemDirect ? `data-focus="${esc(item.id)}"` : ""} href="${esc(gemUrl || "https://gemini.google.com/")}" target="_blank" rel="noopener">${item.tab_open ? "↗ 切到分頁" : (gemDirect ? "↗ Gemini" : "❌ ↗ Gemini")}</a>`;
   }
+  if (item.tab_open) tagsHtml += `<span class="tag" style="background:rgba(56,189,248,0.2);color:var(--accent);" title="瀏覽器目前開著 ${item.tab_open} 個此對話的分頁">🌐 已開分頁</span>`;
   const tmuxTarget = kind === "tmux" ? item.pane_id : (item.tmux_session || "");
   if (tmuxTarget) {
     actionsHtml += `<button data-tmux="${esc(tmuxTarget)}" data-label="${esc(item.title || item.project || item.session)}">📺 終端機</button>`;
   }
   if (item.key) {
     actionsHtml += `<select class="grp-select" data-key="${esc(item.key)}" style="font-size:12px;padding:4px 6px;">${groupOptionsHtml(item.group || "")}</select>`;
+    actionsHtml += `<button class="btn-hide" data-key="${esc(item.key)}" data-hidden="${item.hidden ? "1" : "0"}" title="${item.hidden ? "取消隱藏" : "隱藏此卡片"}">${item.hidden ? "👁️ 顯示" : "🙈 隱藏"}</button>`;
   }
 
-  const title = (kind === "agy" || kind === "gemini") ? item.title : (kind === "claude" ? (item.project || item.id) : `${item.session} (${item.pane_id})`);
+  const title = (kind === "agy" || kind === "gemini") ? item.title : (kind === "claude" ? (item.title || item.project || item.id) : `${item.session} (${item.pane_id})`);
   const sub = kind === "tmux" ? item.cwd : (item.snippet || item.preview || item.cwd || "");
   const timeStr = item.updated_at ? `<span>${esc(item.updated_at)}</span>` : "";
 
@@ -2492,8 +3374,32 @@ function renderCard(item, kind) {
     </div>`;
 }
 
+function updateAttentionBadge(active) {
+  const n = active.length;
+  const red = active.some(r => r.level === "red");
+  document.title = (n ? `(${n}) 待回應 · ` : "") + "Unified Agent Dashboard";
+  try {
+    const c = document.createElement("canvas");
+    c.width = c.height = 32;
+    const g = c.getContext("2d");
+    g.fillStyle = n ? (red ? "#ef4444" : "#f59e0b") : "#38bdf8";
+    g.beginPath(); g.arc(16, 16, 15, 0, Math.PI * 2); g.fill();
+    g.fillStyle = "#fff"; g.font = "bold 20px sans-serif"; g.textAlign = "center"; g.textBaseline = "middle";
+    g.fillText(n ? String(Math.min(n, 99)) : "·", 16, 17);
+    let link = document.querySelector("link[rel='icon']");
+    if (!link) { link = document.createElement("link"); link.rel = "icon"; document.head.appendChild(link); }
+    link.href = c.toDataURL("image/png");
+  } catch (e) {}
+}
+
 function render() {
   if (!lastData) return;
+  if (lastData.new_urls) {
+    for (const [k, id] of [["claude", "new-claude"], ["gemini", "new-gemini"], ["gemini_task", "new-gemini-task"], ["agy", "new-agy"]]) {
+      const el = document.getElementById(id);
+      if (el && lastData.new_urls[k]) el.href = lastData.new_urls[k];
+    }
+  }
   const q = elQ.value.trim().toLowerCase();
   const fs = elStatus.value;
   const fsrc = elSource.value;
@@ -2504,6 +3410,7 @@ function render() {
   const allGemini = (lastData.gemini || []).map(x => ({...x, _kind: "gemini", _srcKey: "gemini"}));
   const allTmux = (lastData.tmux || []).map(x => ({...x, _kind: "tmux", _srcKey: "tmux", status: "running"}));
 
+  const byKeyAll = new Map([...allAgy, ...allClaude, ...allGemini].map(x => [x.key, x]));
   const counts = { running: 0, waiting: 0, idle: 0 };
   [...allAgy, ...allClaude, ...allGemini].forEach(x => {
     const s = x.status || "idle";
@@ -2516,10 +3423,12 @@ function render() {
     <span class="pill idle">閒置 ${counts.idle}</span>
     <span class="pill">LS ${lastData.ls_connected ? "🟢" : "⚪"}</span>
     <span class="pill">tmux ${lastData.tmux_available ? "🟢" : "⚪"}</span>
+    <span class="pill" title="Zen Tabs Bridge">Zen ${lastData.zen_available ? "🟢" : "⚪"}</span>
     <span class="pill">${esc(lastData.generated_at)}</span>
   `;
 
   function matchItem(x) {
+    if (!elHidden.checked && (x.hidden || x.archived)) return false;
     if (fs !== "all" && (x.status || "idle") !== fs) return false;
     if (fsrc === "claude") {
       if (x._kind !== "claude") return false;
@@ -2535,7 +3444,7 @@ function render() {
 
   function sortItems(arr) {
     const mode = elSort.value;
-    const weight = { waiting: 0, running: 1, idle: 2, ended: 3 };
+    const weight = { waiting: 0, running: 1, idle: 2, offline: 3, ended: 4 };
     return [...arr].sort((a, b) => {
       if (mode === "priority") {
         const wa = weight[a.status || "idle"] ?? 2;
@@ -2602,13 +3511,73 @@ function render() {
   if (!html) {
     html = `<div class="empty">沒有符合篩選條件的對話或工作階段。</div>`;
   }
-  elContent.innerHTML = html;
+  const attList = (lastData.attention || []).filter(r => {
+    const it = byKeyAll.get(r.key);
+    return !(it && (it.hidden || it.archived));
+  });
+  let attHtml = "";
+  if (attList.length) {
+    const nowS = Date.now() / 1000;
+    attHtml = `<div class="att-wrap"><div class="section-title">🔔 待我回應 (${attList.length})</div><div class="grid">` +
+      attList.map(r => {
+        const it = byKeyAll.get(r.key);
+        const mins = Math.max(0, Math.floor((nowS - r.since) / 60));
+        const lvl = r.level === "red"
+          ? `<span class="lvl-red">🔴 等授權／確認</span>`
+          : `<span class="lvl-yellow">🟡 跑完待回應</span>`;
+        const card = it ? renderCard(it, it._kind)
+          : `<div class="card"><div class="card-title">${esc(r.key)}</div><div class="preview">${esc(r.reason || "")}</div></div>`;
+        return `<div class="att-item ${r.snoozed ? "snoozed" : ""}"><div class="att-bar">${lvl}<span>已等 ${mins} 分</span>` +
+          (r.snoozed ? `<span>💤 已暫停提醒</span>` : `<button data-att="snooze" data-key="${esc(r.key)}">稍後 30 分</button>`) +
+          `<button data-att="ack" data-key="${esc(r.key)}">✓ 已讀</button></div>${card}</div>`;
+      }).join("") + `</div></div>`;
+  }
+  updateAttentionBadge(attList.filter(r => !r.snoozed));
+  const staleItems = [...allAgy, ...allClaude, ...allGemini].filter(x => (x.archived || x.hidden) && x.tab_open && x.tab_needle);
+  const staleBtn = document.getElementById("btn-close-stale");
+  window.__staleItems = staleItems;
+  staleBtn.style.display = staleItems.length ? "" : "none";
+  staleBtn.textContent = `🧹 關閉已封存/隱藏的分頁 (${staleItems.length})`;
+  elContent.innerHTML = attHtml + html;
+  elContent.querySelectorAll("button[data-att]").forEach(btn => {
+    btn.addEventListener("click", async () => {
+      await fetch("/api/attention", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({action: btn.dataset.att, key: btn.dataset.key, minutes: 30}),
+      });
+      await loadDashboard();
+    });
+  });
 
+  elContent.querySelectorAll("[data-owner-sid]").forEach(tag => {
+    tag.addEventListener("click", async () => {
+      const v = prompt("這個對話屬於哪個帳戶？（留空 = 清除手動設定）", tag.dataset.ownerCur || "");
+      if (v === null) return;
+      await fetch("/api/claude/owner", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({session_id: tag.dataset.ownerSid, label: v.trim()}),
+      });
+      await loadDashboard();
+    });
+  });
   elContent.querySelectorAll("button[data-tmux]").forEach(btn => {
     btn.addEventListener("click", () => openTmuxModal(btn.dataset.tmux, btn.dataset.label));
   });
   elContent.querySelectorAll("button[data-view]").forEach(btn => {
     btn.addEventListener("click", () => openFrameModal(btn.dataset.view, btn.dataset.label));
+  });
+  elContent.querySelectorAll("button.btn-hide").forEach(btn => {
+    btn.addEventListener("click", async () => {
+      const act = btn.dataset.hidden === "1" ? "unhide" : "hide";
+      await fetch("/api/groups", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({action: act, key: btn.dataset.key}),
+      });
+      await loadDashboard();
+    });
   });
   elContent.querySelectorAll("select.grp-select").forEach(sel => {
     sel.addEventListener("change", async () => {
@@ -2694,6 +3663,36 @@ async function reloadModal() {
   }
 }
 
+elContent.addEventListener("click", async (ev) => {
+  const a = ev.target.closest && ev.target.closest("a[data-focus]");
+  if (!a || ev.metaKey || ev.ctrlKey || ev.shiftKey) return;
+  ev.preventDefault();
+  const href = a.href;
+  let found = false;
+  try {
+    const res = await fetch("/api/tab/focus", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({needle: a.dataset.focus}),
+    });
+    found = !!(await res.json()).found;
+  } catch (e) {}
+  if (!found) window.open(href, "_blank", "noopener");
+});
+
+document.getElementById("btn-close-stale").addEventListener("click", async () => {
+  const items = window.__staleItems || [];
+  if (!items.length) return;
+  const list = items.map(x => "• " + (x.title || x.project || x.id)).join("\\n");
+  if (!confirm(`即將關閉瀏覽器中這 ${items.length} 個對話的分頁（已封存或已隱藏）：\\n\\n${list}\\n\\n分頁內未送出的輸入會遺失，確定嗎？`)) return;
+  await fetch("/api/tab/close", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({needles: items.map(x => x.tab_needle)}),
+  });
+  await loadDashboard();
+});
+
 document.getElementById("btn-new-group").addEventListener("click", async () => {
   const name = (prompt("輸入新分組名稱：") || "").trim();
   if (!name) return;
@@ -2712,6 +3711,7 @@ elView.addEventListener("change", render);
 elSort.addEventListener("change", render);
 elStatus.addEventListener("change", render);
 elSource.addEventListener("change", render);
+elHidden.addEventListener("change", render);
 
 loadDashboard();
 setInterval(() => {
@@ -2727,7 +3727,9 @@ GEMINI_USERSCRIPT_JS = r"""
 // ==UserScript==
 // @name         Gemini Web Monitor (Unified Dashboard)
 // @namespace    https://github.com/Aiuanyu/AgyChat2MD
-// @version      1.0.0
+// @version      1.4.0
+// @updateURL    http://127.0.0.1:18765/gemini-monitor.user.js
+// @downloadURL  http://127.0.0.1:18765/gemini-monitor.user.js
 // @description  Sync Gemini Web conversation list and active streaming state to local Unified Dashboard
 // @match        https://gemini.google.com/*
 // @grant        GM_xmlhttpRequest
@@ -2752,15 +3754,26 @@ GEMINI_USERSCRIPT_JS = r"""
       if (!id || seen.has(id)) return;
       seen.add(id);
       const title = (a.textContent || "").replace(/\s+/g, " ").trim();
-      if (title) out.push({ id, title: title.slice(0, 120), url: href });
+      // Sidebar status badge: in-progress (spinner) / needs-input / unread (blue dot)
+      const bd = a.querySelector(".badge-icon");
+      let badge = "";
+      if (bd) {
+        if (bd.classList.contains("needs-input")) badge = "needs-input";
+        else if (bd.classList.contains("in-progress")) badge = "in-progress";
+        else if (bd.classList.contains("unread")) badge = "unread";
+      }
+      if (title) out.push({ id, title: title.slice(0, 120), url: href, badge });
     });
-    return out.slice(0, 25);
+    return out.slice(0, 80);
   }
 
+  let lastStreaming = false;
+
   function isStreaming() {
-    const stopBtn = document.querySelector('button[aria-label*="Stop" i], button[aria-label*="停止" i]');
-    return Boolean(stopBtn && stopBtn.offsetParent !== null);
+    const sel = 'button[aria-label*="Stop" i], button[aria-label*="停止" i], button[aria-label*="中止" i], button.stop, .send-button.stop';
+    return Array.from(document.querySelectorAll(sel)).some(b => b.offsetParent !== null);
   }
+
 
   function collectSnippet() {
     const blocks = document.querySelectorAll("user-query, model-response, [data-message-author-role]");
@@ -2770,17 +3783,18 @@ GEMINI_USERSCRIPT_JS = r"""
   }
 
   function sendReport() {
-    if (document.hidden) return;
+    // Intentionally NOT skipped when the tab is hidden: replies usually finish while you are elsewhere.
     const activeId = extractChatId(location.href);
     const activeTitle = (document.title || "").replace(/\s*-\s*Gemini\s*$/i, "").trim();
     const payload = {
       active_id: activeId,
       active_title: activeTitle,
       active_url: location.href,
-      is_streaming: isStreaming(),
+      is_streaming: (lastStreaming = isStreaming()),
       snippet: activeId ? collectSnippet() : "",
       items: collectSidebar(),
     };
+
     GM_xmlhttpRequest({
       method: "POST",
       url: ENDPOINT,
@@ -2790,8 +3804,33 @@ GEMINI_USERSCRIPT_JS = r"""
     });
   }
 
+  // Dashboard "＋ G 任務": opening /app#agy-mode=task makes us switch the new-chat page to 任務 mode.
+  if (location.hash.includes("agy-mode=task")) {
+    let tries = 0;
+    const timer = setInterval(() => {
+      const btn = Array.from(document.querySelectorAll("button.gem-segmented-button-action"))
+        .find(x => /^(任務|Tasks?)$/i.test((x.textContent || "").trim()));
+      if (btn) {
+        btn.click();
+        clearInterval(timer);
+        history.replaceState(null, "", location.pathname + location.search);
+      } else if (++tries > 40) {
+        clearInterval(timer);
+      }
+    }, 250);
+  }
+
   setTimeout(sendReport, 1500);
-  setInterval(sendReport, 8000);
+  setInterval(sendReport, 5000);
+  // Report the moment streaming starts/stops instead of waiting for the next interval.
+  let obsTimer = null;
+  new MutationObserver(() => {
+    if (obsTimer) return;
+    obsTimer = setTimeout(() => {
+      obsTimer = null;
+      if (isStreaming() !== lastStreaming) sendReport();
+    }, 400);
+  }).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["aria-label", "class", "disabled"] });
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) sendReport();
   });
@@ -2859,6 +3898,47 @@ def run_gui(port: int, open_browser: bool = True, archive_dir: Optional[Path] = 
                     return
                 saved = update_gemini_report(payload)
                 self._send_json(200, {"ok": True, "count": len(saved.get("items") or {})})
+                return
+
+            if parsed.path == "/api/tab/close":
+                needles = payload.get("needles") if isinstance(payload, dict) else []
+                needles = [str(n) for n in needles][:50] if isinstance(needles, list) else []
+                self._send_json(200, close_browser_tabs(needles))
+                return
+
+            if parsed.path == "/api/tab/focus":
+                needle = str(payload.get("needle") or "") if isinstance(payload, dict) else ""
+                self._send_json(200, focus_browser_tab(needle))
+                return
+
+            if parsed.path == "/api/claude/owner":
+                sid = str(payload.get("session_id") or "").strip() if isinstance(payload, dict) else ""
+                label = str(payload.get("label") or "").strip()[:20] if isinstance(payload, dict) else ""
+                if not sid:
+                    self._send_json(400, {"ok": False, "error": "session_id required"})
+                    return
+                with _DASHBOARD_LOCK:
+                    ov = _read_json_file(OWNER_OVERRIDES_PATH, {})
+                    if not isinstance(ov, dict):
+                        ov = {}
+                    if label:
+                        ov[sid] = label
+                    else:
+                        ov.pop(sid, None)
+                    _write_json_file(OWNER_OVERRIDES_PATH, ov)
+                self._send_json(200, {"ok": True})
+                return
+
+            if parsed.path == "/api/attention":
+                if not isinstance(payload, dict):
+                    self._send_json(400, {"ok": False, "error": "JSON object required"})
+                    return
+                try:
+                    minutes = float(payload.get("minutes") or 30)
+                except (TypeError, ValueError):
+                    minutes = 30.0
+                done = attention_action(str(payload.get("key") or ""), str(payload.get("action") or ""), minutes)
+                self._send_json(200 if done else 404, {"ok": done})
                 return
 
             if parsed.path == "/api/groups":
@@ -2999,12 +4079,18 @@ def run_gui(port: int, open_browser: bool = True, archive_dir: Optional[Path] = 
                 qs = urllib.parse.parse_qs(parsed.query)
                 title_override = qs.get("title", [""])[0].strip()
                 remote_base = qs.get("remote_base", [""])[0].strip()
-                if remote_base:
-                    _save_agy_remote_base(remote_base)
+                remote_p = qs.get("remote_p", [""])[0].strip()
                 if title_override:
                     save_cached_title(cid, title_override)
                 try:
                     data = check_archive_status(cid, title_override, archive_dir)
+                    if remote_base:
+                        conv_source = ""
+                        try:
+                            conv_source = resolve_conversation(discover_conversations(), cid).source or ""
+                        except Exception:
+                            pass
+                        _save_agy_remote_base(remote_base, cid=cid, source=conv_source, remote_p=remote_p)
                     body = json.dumps(data, ensure_ascii=False).encode("utf-8")
                     self.send_response(200)
                     self._send_cors()
@@ -3070,6 +4156,19 @@ def run_gui(port: int, open_browser: bool = True, archive_dir: Optional[Path] = 
                 self.wfile.write(body)
                 return
 
+            if parsed.path.startswith("/icons/"):
+                name = parsed.path[len("/icons/"):]
+                if name in ("claude.png", "gemini.png", "agy.png") and (ICON_DIR / name).is_file():
+                    body = (ICON_DIR / name).read_bytes()
+                    self.send_response(200)
+                    self._send_cors()
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Cache-Control", "max-age=86400")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
             self.send_response(404)
             self._send_cors()
             self.end_headers()
@@ -3078,6 +4177,7 @@ def run_gui(port: int, open_browser: bool = True, archive_dir: Optional[Path] = 
         allow_reuse_address = True
 
     server = ReuseThreadingHTTPServer(("127.0.0.1", port), Handler)
+    start_attention_threads()
     actual_port = server.server_address[1]
     url = f"http://127.0.0.1:{actual_port}/"
     print(f"Agy Exporter server running at {url} (Ctrl+C to quit)")
@@ -3109,6 +4209,8 @@ def main() -> int:
     p_srv.add_argument("--port", type=int, default=18765, help="Port (default: 18765)")
     p_srv.add_argument("--archive-dir", help="Local Markdown archive folder for status checks")
 
+    sub.add_parser("notify-test", help="Test Telegram push (auto-discovers chat_id after you message your bot)")
+
     p_exp = sub.add_parser("export", help="Export a conversation to Markdown")
     p_exp.add_argument("target", help="Conversation ID, unique prefix, or 'latest'")
     p_exp.add_argument("-o", "--output", help="Output .md path (use '-' for stdout)")
@@ -3124,7 +4226,7 @@ def main() -> int:
         parser.print_help()
         return 0
 
-    if sys.argv[1] not in ("list", "gui", "serve", "export", "-h", "--help"):
+    if sys.argv[1] not in ("list", "gui", "serve", "export", "notify-test", "-h", "--help"):
         if sys.argv[1] == "--gui":
             sys.argv[1] = "gui"
         else:
@@ -3139,6 +4241,9 @@ def main() -> int:
     if args.cmd == "serve":
         run_gui(args.port, open_browser=False, archive_dir=resolve_archive_dir(args.archive_dir))
         return 0
+
+    if args.cmd == "notify-test":
+        return run_notify_test()
 
     convs = discover_conversations()
 
