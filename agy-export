@@ -1326,7 +1326,8 @@ def _claude_enrich(sid: str, cwd: str, live: Dict[str, Any], dsk: Dict[str, str]
     live_title = name if (name and live.get("name_source") != "derived") else ""
     return {
         "kind": kind, "owner": label, "owner_basis": basis,
-        "title": live_title or dsk.get("title") or jsonl_title,
+        "title": live_title or dsk.get("title") or jsonl_title
+        or (cloud_session_title(live.get("bridge_id", "")) if kind == "rc" else ""),
         "archived": bool(dsk.get("archived")),
     }
 
@@ -1857,13 +1858,15 @@ def _attn_load() -> Dict[str, Dict[str, Any]]:
 
 
 def attention_set(key: str, kind: str, level: str, account: str = "", reason: str = "",
-                  transcript_path: str = "") -> None:
+                  transcript_path: str = "", title: str = "", url: str = "") -> None:
     now = datetime.now(timezone.utc).timestamp()
     with _ATTN_LOCK:
         data = _attn_load()
         cur = data.get(key)
         if cur and not cur.get("acked") and cur.get("level") == level:
             cur["reason"] = reason or cur.get("reason", "")
+            if title:
+                cur["title"], cur["url"] = title, url
         else:
             keep_since = (
                 cur and not cur.get("acked") and cur.get("level") == "yellow" and level == "red"
@@ -1871,6 +1874,7 @@ def attention_set(key: str, kind: str, level: str, account: str = "", reason: st
             data[key] = {
                 "key": key, "kind": kind, "level": level, "account": account,
                 "reason": reason, "transcript_path": transcript_path,
+                "title": title, "url": url,
                 "since": float(cur["since"]) if keep_since else now,
                 "acked": False, "snooze_until": 0.0,
                 "mac_notified": False, "notified_at": 0.0, "notify_count": 0,
@@ -2166,6 +2170,122 @@ def attention_agy_poll() -> None:
         _AGY_PREV_RUN[cid] = rs
 
 
+CLOUD_CONFIG_PATH = Path.home() / ".config" / "agy-export" / "claude-cloud.json"
+_CLOUD_PREV: Dict[str, Dict[str, Any]] = {}
+_CLOUD_STATE: Dict[str, Any] = {"org": "", "error": ""}
+
+
+def _cloud_token(service: str) -> str:
+    """Read a Claude Code OAuth access token from the macOS keychain (never logged, never written to disk).
+    Returns "" when missing or expired; the token is refreshed by the Claude CLI itself, not by us."""
+    try:
+        out = subprocess.run(["security", "find-generic-password", "-s", service, "-w"],
+                             capture_output=True, text=True, timeout=8)
+        oauth = json.loads(out.stdout).get("claudeAiOauth") or {}
+    except Exception:
+        _CLOUD_STATE["error"] = "keychain"
+        return ""
+    if float(oauth.get("expiresAt") or 0) / 1000 < datetime.now(timezone.utc).timestamp() + 30:
+        _CLOUD_STATE["error"] = "token_expired"
+        return ""
+    _CLOUD_STATE["error"] = ""
+    return str(oauth.get("accessToken") or "")
+
+
+def _cloud_get(token: str, url: str, extra: Optional[Dict[str, str]] = None) -> Any:
+    headers = {"Authorization": "Bearer " + token, "anthropic-beta": "oauth-2025-04-20",
+               "User-Agent": "python-client"}
+    headers.update(extra or {})
+    with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=15) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+_CLOUD_TITLES: Dict[str, tuple] = {}
+_CLOUD_TOKENS: Dict[str, tuple] = {}
+
+
+def cloud_session_title(bridge_id: str) -> str:
+    """Title of a Remote Control session from the claude.ai backend (read-only, cached).
+    Used when the local process only has a derived name (e.g. right after a reboot)."""
+    if not bridge_id:
+        return ""
+    now = datetime.now(timezone.utc).timestamp()
+    hit = _CLOUD_TITLES.get(bridge_id)
+    if hit and now - hit[0] < (900 if hit[1] else 120):
+        return hit[1]
+    cfg = _read_json_file(CLOUD_CONFIG_PATH, {})
+    title = ""
+    for service in cfg.get("title_services") or []:
+        tok = _CLOUD_TOKENS.get(service)
+        if not tok or now - tok[0] > 60:
+            tok = (now, _cloud_token(str(service)))
+            _CLOUD_TOKENS[service] = tok
+        if not tok[1]:
+            continue
+        try:
+            org = _CLOUD_ORGS.get(service)
+            if not org:
+                org = str((_cloud_get(tok[1], "https://api.anthropic.com/api/oauth/profile")
+                           .get("organization") or {}).get("uuid") or "")
+                _CLOUD_ORGS[service] = org
+            row = _cloud_get(tok[1], "https://api.anthropic.com/v1/sessions/" + urllib.parse.quote(bridge_id, safe=""),
+                             {"anthropic-beta": "ccr-byoc-2025-07-29", "anthropic-version": "2023-06-01",
+                              "x-organization-uuid": org})
+            title = str(row.get("title") or "").strip()
+            if title:
+                break
+        except Exception:
+            continue
+    _CLOUD_TITLES[bridge_id] = (now, title)
+    return title
+
+
+_CLOUD_ORGS: Dict[str, str] = {}
+
+
+def attention_cloud_poll() -> None:
+    """Watch Claude project coordinator sessions in the cloud (read-only) and feed the attention queue.
+    Config (local only): claude-cloud.json {"keychain_service", "project_tag", "account"}."""
+    cfg = _read_json_file(CLOUD_CONFIG_PATH, {})
+    service, ptag = str(cfg.get("keychain_service") or ""), str(cfg.get("project_tag") or "")
+    if not service or not ptag:
+        return
+    token = _cloud_token(service)
+    if not token:
+        return
+    if not _CLOUD_STATE["org"]:
+        _CLOUD_STATE["org"] = str((_cloud_get(token, "https://api.anthropic.com/api/oauth/profile")
+                                   .get("organization") or {}).get("uuid") or "")
+    hdr = {"anthropic-beta": "ccr-byoc-2025-07-29", "anthropic-version": "2023-06-01",
+           "x-organization-uuid": _CLOUD_STATE["org"]}
+    rows = _cloud_get(token, "https://api.anthropic.com/v1/sessions?limit=50&tags="
+                      + urllib.parse.quote(ptag, safe=""), hdr).get("data") or []
+    for row in rows:
+        tags = row.get("tags") or []
+        if "config:hearth-channel-session" not in tags:
+            continue
+        sid = str(row.get("id") or "")
+        key = f"cloud:{sid}"
+        bucket = str(row.get("status_bucket") or "").replace("SESSION_STATUS_BUCKET_", "")
+        status = str(row.get("session_status") or "").replace("SESSION_STATUS_", "").lower()
+        unread = bool(row.get("unread"))
+        pts = row.get("post_turn_summary") or {}
+        need = str(pts.get("needs_action") or "").strip()
+        title, url = str(row.get("title") or "專案協調者"), str(row.get("session_url") or "")
+        prev = _CLOUD_PREV.get(sid)
+        if bucket == "WORKING" or status == "running":
+            attention_clear(key)
+        elif bucket == "BLOCKED" or need:
+            attention_set(key, "cloud", "red", account=str(cfg.get("account") or ""),
+                          reason=(need or "等你回應")[:120], title=title, url=url)
+        elif (prev and prev.get("bucket") == "WORKING") or unread:
+            attention_set(key, "cloud", "yellow", account=str(cfg.get("account") or ""),
+                          reason=str(pts.get("recent_action") or "一輪跑完")[:120], title=title, url=url)
+        elif prev and prev.get("unread") and not unread:
+            attention_clear(key)
+        _CLOUD_PREV[sid] = {"bucket": bucket, "unread": unread}
+
+
 def start_attention_threads() -> None:
     def agy_loop() -> None:
         while True:
@@ -2174,6 +2294,14 @@ def start_attention_threads() -> None:
             except Exception:
                 pass
             threading.Event().wait(6)
+
+    def cloud_loop() -> None:
+        while True:
+            try:
+                attention_cloud_poll()
+            except Exception:
+                pass
+            threading.Event().wait(60)
 
     def notify_loop() -> None:
         while True:
@@ -2184,6 +2312,7 @@ def start_attention_threads() -> None:
             threading.Event().wait(20)
 
     threading.Thread(target=agy_loop, daemon=True, name="attn-agy").start()
+    threading.Thread(target=cloud_loop, daemon=True, name="attn-cloud").start()
     threading.Thread(target=notify_loop, daemon=True, name="attn-notify").start()
 
 
@@ -3526,7 +3655,7 @@ function render() {
           ? `<span class="lvl-red">🔴 等授權／確認</span>`
           : `<span class="lvl-yellow">🟡 跑完待回應</span>`;
         const card = it ? renderCard(it, it._kind)
-          : `<div class="card"><div class="card-title">${esc(r.key)}</div><div class="preview">${esc(r.reason || "")}</div></div>`;
+          : `<div class="card"><div class="card-title">${r.url ? `<a href="${esc(r.url)}" target="_blank" rel="noopener">${esc(r.title || r.key)}</a>` : esc(r.title || r.key)}</div><div class="preview">${esc(r.account ? r.account + "｜" : "")}${esc(r.reason || "")}</div></div>`;
         return `<div class="att-item ${r.snoozed ? "snoozed" : ""}"><div class="att-bar">${lvl}<span>已等 ${mins} 分</span>` +
           (r.snoozed ? `<span>💤 已暫停提醒</span>` : `<button data-att="snooze" data-key="${esc(r.key)}">稍後 30 分</button>`) +
           `<button data-att="ack" data-key="${esc(r.key)}">✓ 已讀</button></div>${card}</div>`;
