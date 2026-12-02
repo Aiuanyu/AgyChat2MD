@@ -2309,7 +2309,7 @@ def cloud_only_sessions(known_bridge_ids: set) -> List[Dict[str, Any]]:
             "id": sid, "account": "cloud", "owner": r.get("_owner") or "", "owner_basis": "cloud",
             "kind": "cloud", "archived": False, "title": str(r.get("title") or ""), "cwd": "", "project": "",
             "status": status, "event": "", "preview": str(pts.get("needs_action") or pts.get("recent_action") or ""),
-            "remote_url": str(r.get("session_url") or ""),
+            "remote_url": str(r.get("session_url") or "") or f"https://claude.ai/code/{sid}",
             "updated_at": datetime.fromtimestamp(ts, TZ_UTC8).strftime("%Y-%m-%d %H:%M:%S") if ts else "",
             "sort_ts": ts, "tmux_session": "",
         })
@@ -2402,6 +2402,27 @@ def attention_cloud_poll() -> None:
         _CLOUD_PREV[sid] = {"bucket": bucket, "unread": unread}
 
 
+_CLOUD_WAIT_KEYS: set = set()
+
+
+def attention_cloud_only_poll() -> None:
+    """Cloud-sandbox sessions (any configured account) that are blocked on the user go to the attention queue."""
+    seen = set()
+    for it in cloud_only_sessions(set()):
+        key = f"claude:{it['id']}"
+        if it["status"] == "waiting":
+            attention_set(key, "claude", "red", account=str(it.get("owner") or ""),
+                          reason=str(it.get("preview") or "等你確認")[:120],
+                          title=str(it.get("title") or ""), url=str(it.get("remote_url") or ""))
+            seen.add(key)
+        elif key in _CLOUD_WAIT_KEYS:
+            attention_clear(key)
+    for key in _CLOUD_WAIT_KEYS - seen:
+        attention_clear(key)
+    _CLOUD_WAIT_KEYS.clear()
+    _CLOUD_WAIT_KEYS.update(seen)
+
+
 def start_attention_threads() -> None:
     def agy_loop() -> None:
         while True:
@@ -2415,6 +2436,10 @@ def start_attention_threads() -> None:
         while True:
             try:
                 attention_cloud_poll()
+            except Exception:
+                pass
+            try:
+                attention_cloud_only_poll()
             except Exception:
                 pass
             threading.Event().wait(60)
