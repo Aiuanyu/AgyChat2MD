@@ -717,6 +717,79 @@ def resolve_archive_dir(cli_dir: Optional[str] = None) -> Optional[Path]:
     return p if p.is_dir() else None
 
 
+def resolve_platform_archive_dirs(agy_dir: Optional[Path] = None) -> Dict[str, Optional[Path]]:
+    """Resolve archive directories for Antigravity, Claude, and Gemini."""
+    resolved_agy = agy_dir or resolve_archive_dir()
+    cfg: Dict[str, Any] = {}
+    try:
+        if CONFIG_PATH.is_file():
+            cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        cfg = {}
+
+    def _pick(cfg_key: str, sibling_name: str) -> Optional[Path]:
+        raw = str(cfg.get(cfg_key) or "").strip()
+        if raw:
+            p = Path(raw).expanduser()
+            return p if p.is_dir() else None
+        if resolved_agy is not None:
+            cand = resolved_agy.parent / sibling_name
+            if cand.is_dir():
+                return cand
+        return None
+
+    return {
+        "agy": resolved_agy,
+        "claude": _pick("claude_archive_dir", "Claude 對話"),
+        "gemini": _pick("gemini_archive_dir", "Gemini 對話"),
+    }
+
+
+def _parse_ts_epoch(raw: str) -> float:
+    """Parse UTC+8 or ISO timestamp strings into epoch seconds."""
+    s = str(raw or "").strip()
+    if not s:
+        return 0.0
+    try:
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        m = re.match(r"^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})(?:\s*([+-]\d{2}:?\d{2}))?$", s)
+        if m:
+            date_part, time_part, tz_part = m.groups()
+            iso = f"{date_part}T{time_part}"
+            if tz_part:
+                if ":" not in tz_part:
+                    tz_part = tz_part[:3] + ":" + tz_part[3:]
+                iso += tz_part
+            dt = datetime.fromisoformat(iso)
+        else:
+            dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=TZ_UTC8)
+        return dt.timestamp()
+    except Exception:
+        return 0.0
+
+
+def _extract_archive_id(fm: Dict[str, str]) -> str:
+    """Extract canonical conversation/session ID from frontmatter fields."""
+    cid = fm.get("conversation_id", "").strip()
+    if cid:
+        return cid
+    url = (fm.get("url") or fm.get("conversation_url") or "").strip()
+    if not url:
+        return ""
+    for pat in (
+        r"claude\.ai/code/(session_[A-Za-z0-9_-]+)",
+        r"claude\.ai/chat/([0-9a-fA-F-]{36})",
+        r"gemini\.google\.com/(?:app|gem|share)/([A-Za-z0-9_-]+)",
+    ):
+        m = re.search(pat, url)
+        if m:
+            return m.group(1)
+    return ""
+
+
 def parse_frontmatter(md_path: Path) -> Dict[str, str]:
     meta: Dict[str, str] = {}
     try:
@@ -742,19 +815,34 @@ def parse_frontmatter(md_path: Path) -> Dict[str, str]:
     return meta
 
 
+_ARCHIVE_INDEX_CACHE: Dict[str, tuple[float, Dict[str, Dict[str, Any]]]] = {}
+
+
 def scan_archive_index(
     archive_dir: Optional[Path],
-) -> Optional[Dict[str, Dict[str, Dict[str, str]]]]:
+    ttl: float = 0.0,
+) -> Optional[Dict[str, Dict[str, Any]]]:
     """Scan archive_dir once and return {'by_cid': ..., 'by_name': ...} maps."""
     if not archive_dir or not archive_dir.is_dir():
         return None
-    by_cid: Dict[str, Dict[str, str]] = {}
-    by_name: Dict[str, Dict[str, str]] = {}
+    cache_key = str(archive_dir)
+    now = datetime.now(timezone.utc).timestamp()
+    if ttl > 0:
+        cached = _ARCHIVE_INDEX_CACHE.get(cache_key)
+        if cached and (now - cached[0]) < ttl:
+            return cached[1]
+    by_cid: Dict[str, Dict[str, Any]] = {}
+    by_name: Dict[str, Dict[str, Any]] = {}
     for p in archive_dir.rglob("*.md"):
         if any(part.startswith(".") for part in p.parts):
             continue
         fm = parse_frontmatter(p)
-        saved_time = fm.get("last_modified") or fm.get("exported_at") or ""
+        saved_time = (
+            fm.get("last_modified")
+            or fm.get("updated_at")
+            or fm.get("exported_at")
+            or ""
+        )
         if not saved_time:
             try:
                 f_mtime = p.stat().st_mtime
@@ -763,29 +851,32 @@ def scan_archive_index(
                 )
             except OSError:
                 saved_time = ""
-        entry = {"file": p.name, "saved_time": saved_time}
-        cid = fm.get("conversation_id", "").strip()
-        if cid and cid not in by_cid:
-            by_cid[cid] = entry
-        if p.name not in by_name:
+        saved_ts = _parse_ts_epoch(saved_time)
+        entry = {"file": p.name, "saved_time": saved_time, "saved_ts": saved_ts}
+        cid = _extract_archive_id(fm)
+        if cid:
+            prev = by_cid.get(cid)
+            if not prev or saved_ts > float(prev.get("saved_ts") or 0):
+                by_cid[cid] = entry
+        prev_name = by_name.get(p.name)
+        if not prev_name or saved_ts > float(prev_name.get("saved_ts") or 0):
             by_name[p.name] = entry
-    return {"by_cid": by_cid, "by_name": by_name}
+    result = {"by_cid": by_cid, "by_name": by_name}
+    _ARCHIVE_INDEX_CACHE[cache_key] = (now, result)
+    return result
 
 
-def compute_archive_match(
-    info: ConversationInfo,
-    title_override: str,
-    index: Optional[Dict[str, Dict[str, Dict[str, str]]]],
+def match_archive_status(
+    item_ids: List[str],
+    title: str,
+    current_time: str,
+    index: Optional[Dict[str, Dict[str, Any]]],
+    activity_ts: float = 0.0,
 ) -> Dict[str, Any]:
-    current_time = info.last_modified_time
-    if not current_time and info.transcript_path:
-        t_mtime = Path(info.transcript_path).stat().st_mtime
-        current_time = datetime.fromtimestamp(t_mtime, tz=TZ_UTC8).strftime(
-            "%Y-%m-%d %H:%M:%S +08:00"
-        )
-
+    """Compare a conversation's IDs/title/time against an archive index."""
+    primary_id = next((x for x in item_ids if x), "")
     result: Dict[str, Any] = {
-        "conversation_id": info.conversation_id,
+        "conversation_id": primary_id,
         "archive_configured": index is not None,
         "exists": False,
         "file": "",
@@ -797,21 +888,58 @@ def compute_archive_match(
     if index is None:
         return result
 
-    matched = index["by_cid"].get(info.conversation_id)
-    if not matched:
-        target_name = safe_filename(resolve_title(info, title_override))
+    matched = None
+    for candidate_id in item_ids:
+        if candidate_id and candidate_id in index["by_cid"]:
+            matched = index["by_cid"][candidate_id]
+            break
+    if not matched and title:
+        target_name = safe_filename(title)
         matched = index["by_name"].get(target_name)
     if not matched:
         return result
 
-    saved_time = matched["saved_time"]
-    has_update = bool(current_time and saved_time and current_time > saved_time)
+    saved_time = str(matched.get("saved_time") or "")
+    saved_ts = float(matched.get("saved_ts") or _parse_ts_epoch(saved_time))
+    cur_ts = _parse_ts_epoch(current_time) if current_time else 0.0
+
     result["exists"] = True
     result["file"] = matched["file"]
     result["saved_time"] = saved_time
-    result["has_update"] = has_update
-    result["status"] = "update" if has_update else "latest"
+
+    if cur_ts > 0 and saved_ts > 0:
+        has_update = cur_ts > saved_ts + 1.0
+        result["has_update"] = has_update
+        result["status"] = "update" if has_update else "latest"
+    elif current_time and saved_time:
+        has_update = current_time > saved_time
+        result["has_update"] = has_update
+        result["status"] = "update" if has_update else "latest"
+    elif activity_ts > 0 and saved_ts > 0 and activity_ts > saved_ts + 5.0:
+        result["has_update"] = True
+        result["status"] = "maybe_update"
+    else:
+        result["status"] = "exported"
     return result
+
+
+def compute_archive_match(
+    info: ConversationInfo,
+    title_override: str,
+    index: Optional[Dict[str, Dict[str, Any]]],
+) -> Dict[str, Any]:
+    current_time = info.last_modified_time
+    if not current_time and info.transcript_path:
+        t_mtime = Path(info.transcript_path).stat().st_mtime
+        current_time = datetime.fromtimestamp(t_mtime, tz=TZ_UTC8).strftime(
+            "%Y-%m-%d %H:%M:%S +08:00"
+        )
+    return match_archive_status(
+        [info.conversation_id],
+        resolve_title(info, title_override),
+        current_time,
+        index,
+    )
 
 
 def check_archive_status(
@@ -2109,11 +2237,11 @@ def attention_notify_tick() -> None:
         return
     sent_mac = bool(mac_due)
     if mac_due:
-        send_mac_notification("Agent Dashboard", _attention_summary(mac_due))
+        send_mac_notification("UAD", _attention_summary(mac_due))
     sent_tg = False
     if tg_due:
         longest = int((now - min(float(r["since"]) for r in tg_due)) / 60)
-        text = f"Agent Dashboard：{_attention_summary(active)}（最久已等 {longest} 分）。請開 Tailscale 進看板處理。"
+        text = f"UAD：{_attention_summary(active)}（最久已等 {longest} 分）。請開 Tailscale 進看板處理。"
         sent_tg, _ = send_telegram(cfg, text)
     with _ATTN_LOCK:
         data = _attn_load()
@@ -2459,7 +2587,7 @@ def start_attention_threads() -> None:
 
 def run_notify_test() -> int:
     cfg = load_notify_config()
-    send_mac_notification("Agent Dashboard", "測試：macOS 通知（若沒看到，請見說明）")
+    send_mac_notification("UAD", "測試：macOS 通知（若沒看到，請見說明）")
     print("已送出 macOS 測試通知。")
     token = str(cfg.get("telegram_bot_token") or "").strip()
     if not token:
@@ -2488,12 +2616,12 @@ def run_notify_test() -> int:
         _write_json_file(NOTIFY_CONFIG_PATH, saved)
         cfg["telegram_chat_id"] = saved["telegram_chat_id"]
         print("已寫入 chat_id。")
-    ok, info = send_telegram(cfg, "Agent Dashboard 測試：推播通道正常 ✅")
+    ok, info = send_telegram(cfg, "UAD 測試：推播通道正常 ✅")
     print("Telegram 測試", "成功" if ok else f"失敗（{info}）")
     return 0 if ok else 1
 
 
-def build_dashboard_payload() -> Dict[str, Any]:
+def build_dashboard_payload(archive_dir: Optional[Path] = None) -> Dict[str, Any]:
     groups_data = load_groups()
     assignments = groups_data["assignments"]
     hidden_set = set(groups_data.get("hidden") or [])
@@ -2607,6 +2735,27 @@ def build_dashboard_payload() -> Dict[str, Any]:
         gi["key"] = gkey
         gi["group"] = assignments.get(gkey, "")
         gi["hidden"] = gkey in hidden_set
+
+    platform_dirs = resolve_platform_archive_dirs(archive_dir)
+    agy_idx = scan_archive_index(platform_dirs.get("agy"), ttl=10.0)
+    claude_idx = scan_archive_index(platform_dirs.get("claude"), ttl=10.0)
+    gemini_idx = scan_archive_index(platform_dirs.get("gemini"), ttl=10.0)
+
+    def _attach_archive(it: Dict[str, Any], ids: List[str], idx: Optional[Dict[str, Dict[str, Any]]], act_ts: float = 0.0) -> None:
+        m = match_archive_status(ids, str(it.get("title") or ""), str(it.get("updated_at") or ""), idx, activity_ts=act_ts)
+        it["archive_status"] = m["status"]
+        it["archive_file"] = m["file"]
+        it["archive_saved_time"] = m["saved_time"]
+
+    for it in agy_items:
+        _attach_archive(it, [str(it.get("id") or "")], agy_idx)
+    for it in claude_items:
+        rurl = str(it.get("remote_url") or "")
+        bridge_id = rurl.rsplit("/", 1)[-1] if rurl else ""
+        _attach_archive(it, [bridge_id, str(it.get("id") or "")], claude_idx)
+    for it in gemini_items:
+        act_ts = max(float(it.get("sort_ts") or 0), float(it.get("badge_ts") or 0))
+        _attach_archive(it, [str(it.get("id") or "")], gemini_idx, act_ts=act_ts)
 
     zen_ok, zen_list = zen_tabs()
     if zen_ok:
@@ -3386,7 +3535,7 @@ DASHBOARD_HTML = """<!doctype html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-<title>Unified Agent Dashboard</title>
+<title>UAD</title>
 <style>
   :root {
     color-scheme: light dark;
@@ -3463,7 +3612,7 @@ DASHBOARD_HTML = """<!doctype html>
 <body>
 <header>
   <div class="top-row">
-    <h1><span>📊</span> Unified Agent Dashboard</h1>
+    <h1><span>📊</span> UAD <small style="font-weight:400;font-size:12px;opacity:.6">Unified Agent Dashboard</small></h1>
     <div class="pills" id="summary-pills"></div>
     <div class="pills">
       <span class="pills" title="開全新對話（在新分頁）">
@@ -3624,6 +3773,18 @@ function renderCard(item, kind) {
     actionsHtml += `<a class="btn" ${gemDirect ? `data-focus="${esc(item.id)}"` : ""} href="${esc(gemUrl || "https://gemini.google.com/")}" target="_blank" rel="noopener">${item.tab_open ? "↗ 切到分頁" : (gemDirect ? "↗ Gemini" : "❌ ↗ Gemini")}</a>`;
   }
   if (item.tab_open) tagsHtml += `<span class="tag" style="background:rgba(56,189,248,0.2);color:var(--accent);" title="瀏覽器目前開著 ${item.tab_open} 個此對話的分頁">🌐 已開分頁</span>`;
+  const archMap = {
+    none: ["未匯出", "color:var(--muted);"],
+    update: ["↻ 有更新", "background:var(--wait-bg);color:var(--wait-fg);"],
+    maybe_update: ["↻ 可能有更新", "background:var(--wait-bg);color:var(--wait-fg);"],
+    latest: ["✓ 已最新", "background:var(--run-bg);color:var(--run-fg);"],
+    exported: ["✓ 已匯出", "background:var(--run-bg);color:var(--run-fg);"],
+  };
+  if (item.archive_status && archMap[item.archive_status]) {
+    const [aLbl, aStyle] = archMap[item.archive_status];
+    const aTip = item.archive_file ? `${item.archive_file}\n已存：${item.archive_saved_time || ""}` : "尚未匯出至筆記庫";
+    tagsHtml += `<span class="tag" style="${aStyle}" title="${esc(aTip)}">${aLbl}</span>`;
+  }
   const tmuxTarget = kind === "tmux" ? item.pane_id : (item.tmux_session || "");
   if (tmuxTarget) {
     actionsHtml += `<button data-tmux="${esc(tmuxTarget)}" data-label="${esc(item.title || item.project || item.session)}">📺 終端機</button>`;
@@ -3652,7 +3813,7 @@ function renderCard(item, kind) {
 function updateAttentionBadge(active) {
   const n = active.length;
   const red = active.some(r => r.level === "red");
-  document.title = (n ? `(${n}) 待回應 · ` : "") + "Unified Agent Dashboard";
+  document.title = (n ? `(${n}) 待回應 · ` : "") + "UAD";
   try {
     const c = document.createElement("canvas");
     c.width = c.height = 32;
@@ -4307,9 +4468,34 @@ def run_gui(port: int, open_browser: bool = True, archive_dir: Optional[Path] = 
 
             if parsed.path == "/api/dashboard":
                 try:
-                    self._send_json(200, build_dashboard_payload())
+                    self._send_json(200, build_dashboard_payload(archive_dir))
                 except Exception as exc:
                     self._send_json(500, {"ok": False, "error": str(exc)})
+                return
+
+            if parsed.path == "/api/archive-status":
+                qs = urllib.parse.parse_qs(parsed.query)
+                platform = qs.get("platform", [""])[0].strip().lower()
+                item_id = qs.get("id", [""])[0].strip()
+                url_str = qs.get("url", [""])[0].strip()
+                title = qs.get("title", [""])[0].strip()
+                updated_at = qs.get("updated_at", [""])[0].strip()
+                refresh = qs.get("refresh", [""])[0].strip() == "1"
+                if not item_id and url_str:
+                    item_id = _extract_archive_id({"url": url_str})
+                if platform not in ("agy", "claude", "gemini"):
+                    if "claude.ai" in url_str:
+                        platform = "claude"
+                    elif "gemini.google.com" in url_str:
+                        platform = "gemini"
+                    else:
+                        platform = "agy"
+                pdirs = resolve_platform_archive_dirs(archive_dir)
+                idx = scan_archive_index(pdirs.get(platform), ttl=0.0 if refresh else 5.0)
+                data = match_archive_status([item_id] if item_id else [], title, updated_at, idx)
+                data["ok"] = True
+                data["platform"] = platform
+                self._send_json(200, data)
                 return
 
             if parsed.path == "/api/tmux/capture":
