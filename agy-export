@@ -41,6 +41,7 @@ _DESKTOP_SESS_CACHE: Dict[str, Any] = {}
 _AGY_ACT_CACHE: Dict[str, Any] = {"ts": 0.0, "map": {}}
 _AGY_FILE_ACTIVE: Dict[str, bool] = {}
 AGY_ACTIVE_SECS = 30.0  # file untouched this long => treated as finished (fallback when LS is unreachable)
+AGY_RECENT_SECS = 600.0  # on first sighting, a conversation that stopped within this window counts as just finished
 _ZEN_TABS_CACHE: Dict[str, Any] = {"ts": 0.0, "ok": False, "tabs": []}
 TAB_HOST_ALLOWLIST = ("antigravity.google.com", "gemini.google.com", "claude.ai")
 ZEN_BRIDGE_URL = os.environ.get("ZEN_TABS_BRIDGE_URL", "http://127.0.0.1:27680")
@@ -1291,7 +1292,7 @@ def _pid_alive(pid: int) -> bool:
 
 def _claude_enrich(sid: str, cwd: str, live: Dict[str, Any], dsk: Dict[str, str],
                    jsonl_title: str, jsonl_owner: str, kinds: Dict[str, str],
-                   hook_tag: str = "", override: str = "") -> Dict[str, Any]:
+                   hook_tag: str = "", override: str = "", bridge_id: str = "") -> Dict[str, Any]:
     """Resolve kind (desktop / rc / cli), account label (+ basis) and best title for a Claude session.
 
     Account basis, most to least reliable: the desktop app's per-account session store; for Remote
@@ -1306,8 +1307,11 @@ def _claude_enrich(sid: str, cwd: str, live: Dict[str, Any], dsk: Dict[str, str]
         kind = kinds.get(sid, "desktop" if dsk else "")
     rules = (_read_json_file(ACCOUNTS_PATH, {}) or {}).get("_rules") or {}
     label, basis = "", ""
+    cloud_owner = cloud_session_info(bridge_id)["owner"] if bridge_id else ""
     if override:
         label, basis = override, "manual"
+    elif cloud_owner:
+        label, basis = cloud_owner, "cloud"
     elif hook_tag:
         label, basis = hook_tag, "tag"
     elif dsk.get("owner"):
@@ -1448,12 +1452,12 @@ def discover_claude_sessions(tmux_panes: List[Dict[str, Any]], limit: int = 24) 
                 status = "running" if (datetime.now(timezone.utc).timestamp() - mtime) < 45 else "idle"
             panes = tmux_by_cwd.get(cwd, [])
             meta = _claude_session_meta(jf)
-            enr = _claude_enrich(sid, cwd, live, desktop_map.get(sid) or {}, meta["title"], meta["owner"], kinds,
-                                 str(hook.get("account_tag") or ""), str(overrides.get(sid) or ""))
-            alive = bool(live) and _pid_alive(int(live.get("pid") or 0))
             if live.get("bridge_id"):
                 kinds[f"bridge:{sid}"] = live["bridge_id"]
             bridge_id = live.get("bridge_id") or kinds.get(f"bridge:{sid}", "")
+            enr = _claude_enrich(sid, cwd, live, desktop_map.get(sid) or {}, meta["title"], meta["owner"], kinds,
+                                 str(hook.get("account_tag") or ""), str(overrides.get(sid) or ""), bridge_id)
+            alive = bool(live) and _pid_alive(int(live.get("pid") or 0))
             if not alive and status in ("idle", "waiting", "running"):
                 status = "offline"
             sessions_by_id[sid] = {
@@ -1493,7 +1497,8 @@ def discover_claude_sessions(tmux_panes: List[Dict[str, Any]], limit: int = 24) 
             "id": sid,
             **{k: v for k, v in _claude_enrich(
                 sid, cwd, live, desktop_map.get(sid) or {}, hmeta["title"], hmeta["owner"], kinds,
-                str(hook.get("account_tag") or ""), str(overrides.get(sid) or "")
+                str(hook.get("account_tag") or ""), str(overrides.get(sid) or ""),
+                str(live.get("bridge_id") or kinds.get(f"bridge:{sid}", ""))
             ).items()},
             "account": str(hook.get("account") or "default"),
             "cwd": cwd,
@@ -1858,7 +1863,8 @@ def _attn_load() -> Dict[str, Dict[str, Any]]:
 
 
 def attention_set(key: str, kind: str, level: str, account: str = "", reason: str = "",
-                  transcript_path: str = "", title: str = "", url: str = "") -> None:
+                  transcript_path: str = "", title: str = "", url: str = "",
+                  help: str = "", help_cmd: str = "") -> None:
     now = datetime.now(timezone.utc).timestamp()
     with _ATTN_LOCK:
         data = _attn_load()
@@ -1867,6 +1873,8 @@ def attention_set(key: str, kind: str, level: str, account: str = "", reason: st
             cur["reason"] = reason or cur.get("reason", "")
             if title:
                 cur["title"], cur["url"] = title, url
+            if help:
+                cur["help"], cur["help_cmd"] = help, help_cmd
         else:
             keep_since = (
                 cur and not cur.get("acked") and cur.get("level") == "yellow" and level == "red"
@@ -1874,7 +1882,7 @@ def attention_set(key: str, kind: str, level: str, account: str = "", reason: st
             data[key] = {
                 "key": key, "kind": kind, "level": level, "account": account,
                 "reason": reason, "transcript_path": transcript_path,
-                "title": title, "url": url,
+                "title": title, "url": url, "help": help, "help_cmd": help_cmd,
                 "since": float(cur["since"]) if keep_since else now,
                 "acked": False, "snooze_until": 0.0,
                 "mac_notified": False, "notified_at": 0.0, "notify_count": 0,
@@ -2154,6 +2162,8 @@ def attention_agy_poll() -> None:
                 continue
             active = (now - mt) < AGY_ACTIVE_SECS
             prev = _AGY_FILE_ACTIVE.get(cid)
+            if prev is None and not active and now - mt < AGY_RECENT_SECS:
+                prev = True  # first sighting (e.g. after a service restart): recently stopped => assume it just finished
             if active:
                 attention_clear(f"agy:{cid}")
             elif prev is True:
@@ -2200,59 +2210,161 @@ def _cloud_get(token: str, url: str, extra: Optional[Dict[str, str]] = None) -> 
         return json.loads(resp.read().decode("utf-8"))
 
 
-_CLOUD_TITLES: Dict[str, tuple] = {}
+_CLOUD_INFO: Dict[str, tuple] = {}
 _CLOUD_TOKENS: Dict[str, tuple] = {}
+_CLOUD_LIST: Dict[str, Any] = {"ts": 0.0, "rows": []}
+
+
+def _cloud_accounts() -> Dict[str, str]:
+    """keychain service -> account label (local config only)."""
+    cfg = _read_json_file(CLOUD_CONFIG_PATH, {})
+    acc = cfg.get("accounts")
+    if isinstance(acc, dict) and acc:
+        return {str(k): str(v) for k, v in acc.items()}
+    return {str(s): "" for s in (cfg.get("title_services") or [])}
+
+
+def _cloud_auth(service: str) -> tuple:
+    """(token, org uuid, headers) for a keychain service; token cached 60 s, org cached."""
+    now = datetime.now(timezone.utc).timestamp()
+    tok = _CLOUD_TOKENS.get(service)
+    if not tok or now - tok[0] > 60:
+        tok = (now, _cloud_token(service))
+        _CLOUD_TOKENS[service] = tok
+    if not tok[1]:
+        return "", "", {}
+    org = _CLOUD_ORGS.get(service)
+    if not org:
+        org = str((_cloud_get(tok[1], "https://api.anthropic.com/api/oauth/profile")
+                   .get("organization") or {}).get("uuid") or "")
+        _CLOUD_ORGS[service] = org
+    return tok[1], org, {"anthropic-beta": "ccr-byoc-2025-07-29", "anthropic-version": "2023-06-01",
+                         "x-organization-uuid": org}
+
+
+def cloud_session_info(bridge_id: str) -> Dict[str, str]:
+    """Ask each configured account's token for this Remote Control session (read-only, cached).
+    The account whose token gets a 200 owns the session; the server is the authority.
+    Returns {"title", "owner"} (empty strings when unknown)."""
+    if not bridge_id:
+        return {"title": "", "owner": ""}
+    now = datetime.now(timezone.utc).timestamp()
+    hit = _CLOUD_INFO.get(bridge_id)
+    if hit and now - hit[0] < (900 if hit[1]["owner"] else 300):
+        return hit[1]
+    info = {"title": "", "owner": ""}
+    for service, label in _cloud_accounts().items():
+        try:
+            tok, _org, hdr = _cloud_auth(service)
+            if not tok:
+                continue
+            row = _cloud_get(tok, "https://api.anthropic.com/v1/sessions/" + urllib.parse.quote(bridge_id, safe=""), hdr)
+            info = {"title": str(row.get("title") or "").strip(), "owner": label}
+            break
+        except Exception:
+            continue
+    _CLOUD_INFO[bridge_id] = (now, info)
+    return info
 
 
 def cloud_session_title(bridge_id: str) -> str:
-    """Title of a Remote Control session from the claude.ai backend (read-only, cached).
-    Used when the local process only has a derived name (e.g. right after a reboot)."""
-    if not bridge_id:
-        return ""
+    return cloud_session_info(bridge_id)["title"]
+
+
+def cloud_only_sessions(known_bridge_ids: set) -> List[Dict[str, Any]]:
+    """Sessions that run in Anthropic's cloud sandbox (no local transcript), for every configured account."""
     now = datetime.now(timezone.utc).timestamp()
-    hit = _CLOUD_TITLES.get(bridge_id)
-    if hit and now - hit[0] < (900 if hit[1] else 120):
-        return hit[1]
-    cfg = _read_json_file(CLOUD_CONFIG_PATH, {})
-    title = ""
-    for service in cfg.get("title_services") or []:
-        tok = _CLOUD_TOKENS.get(service)
-        if not tok or now - tok[0] > 60:
-            tok = (now, _cloud_token(str(service)))
-            _CLOUD_TOKENS[service] = tok
-        if not tok[1]:
+    if now - float(_CLOUD_LIST["ts"]) < 60:
+        rows = list(_CLOUD_LIST["rows"])
+    else:
+        rows = []
+        for service, label in _cloud_accounts().items():
+            try:
+                tok, _org, hdr = _cloud_auth(service)
+                if not tok:
+                    continue
+                for r in _cloud_get(tok, "https://api.anthropic.com/v1/sessions?limit=100", hdr).get("data") or []:
+                    r["_owner"] = label
+                    rows.append(r)
+            except Exception:
+                continue
+        _CLOUD_LIST.update({"ts": now, "rows": rows})
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=14)).isoformat()
+    out: List[Dict[str, Any]] = []
+    for r in rows:
+        sid = str(r.get("id") or "")
+        if r.get("environment_kind") != "anthropic_cloud" or sid in known_bridge_ids:
             continue
+        st = str(r.get("session_status") or "").replace("SESSION_STATUS_", "").lower()
+        if st == "archived" or str(r.get("updated_at") or "") < cutoff:
+            continue
+        bucket = str(r.get("status_bucket") or "").upper()
+        status = "running" if st == "running" else ("waiting" if bucket.endswith("BLOCKED") else "idle")
+        pts = r.get("post_turn_summary") or {}
         try:
-            org = _CLOUD_ORGS.get(service)
-            if not org:
-                org = str((_cloud_get(tok[1], "https://api.anthropic.com/api/oauth/profile")
-                           .get("organization") or {}).get("uuid") or "")
-                _CLOUD_ORGS[service] = org
-            row = _cloud_get(tok[1], "https://api.anthropic.com/v1/sessions/" + urllib.parse.quote(bridge_id, safe=""),
-                             {"anthropic-beta": "ccr-byoc-2025-07-29", "anthropic-version": "2023-06-01",
-                              "x-organization-uuid": org})
-            title = str(row.get("title") or "").strip()
-            if title:
-                break
+            ts = datetime.fromisoformat(str(r.get("updated_at")).replace("Z", "+00:00")).timestamp()
         except Exception:
-            continue
-    _CLOUD_TITLES[bridge_id] = (now, title)
-    return title
+            ts = 0.0
+        out.append({
+            "id": sid, "account": "cloud", "owner": r.get("_owner") or "", "owner_basis": "cloud",
+            "kind": "cloud", "archived": False, "title": str(r.get("title") or ""), "cwd": "", "project": "",
+            "status": status, "event": "", "preview": str(pts.get("needs_action") or pts.get("recent_action") or ""),
+            "remote_url": str(r.get("session_url") or ""),
+            "updated_at": datetime.fromtimestamp(ts, TZ_UTC8).strftime("%Y-%m-%d %H:%M:%S") if ts else "",
+            "sort_ts": ts, "tmux_session": "",
+        })
+    return out
 
 
 _CLOUD_ORGS: Dict[str, str] = {}
+
+
+_CLOUD_REFRESH_TS = [0.0]
+
+
+def _cloud_try_refresh(config_dir: str) -> None:
+    """Run one trivial `claude -p` so the CLI refreshes its own login. At most once per 30 minutes."""
+    now = datetime.now(timezone.utc).timestamp()
+    if now - _CLOUD_REFRESH_TS[0] < 1800:
+        return
+    _CLOUD_REFRESH_TS[0] = now
+    env = dict(os.environ)
+    env["CLAUDE_CONFIG_DIR"] = str(Path(config_dir).expanduser())
+    try:
+        subprocess.run(["claude", "-p", "hi"], env=env, cwd=str(Path.home()),
+                       capture_output=True, text=True, timeout=120)
+    except Exception:
+        pass
 
 
 def attention_cloud_poll() -> None:
     """Watch Claude project coordinator sessions in the cloud (read-only) and feed the attention queue.
     Config (local only): claude-cloud.json {"keychain_service", "project_tag", "account"}."""
     cfg = _read_json_file(CLOUD_CONFIG_PATH, {})
-    service, ptag = str(cfg.get("keychain_service") or ""), str(cfg.get("project_tag") or "")
-    if not service or not ptag:
+    service = str(cfg.get("keychain_service") or "")
+    ptag = str(cfg.get("watch_tag") or "config:hearth-channel-session")  # every project's coordinator
+    if not service:
         return
     token = _cloud_token(service)
+    cfg_dir = str(cfg.get("config_dir") or "")
+    if not token and _CLOUD_STATE["error"] == "token_expired" and cfg_dir:
+        _cloud_try_refresh(cfg_dir)  # the CLI renews its own token; we never touch the refresh token
+        token = _cloud_token(service)
     if not token:
+        if _CLOUD_STATE["error"] == "token_expired":
+            cmd = (f"CLAUDE_CONFIG_DIR={cfg_dir} claude auth login" if cfg_dir else "claude auth login")
+            check = (f"CLAUDE_CONFIG_DIR={cfg_dir} claude -p hi" if cfg_dir else "claude -p hi")
+            attention_set(
+                "cloud-auth", "cloud", "red", title="雲端監控登入已過期",
+                reason="自動更新失敗，需要重新登入（點「怎麼修復」）",
+                help=("看板每分鐘讀取該帳戶在鑰匙圈的登入來監控專案；登入過期了，自動更新也失敗，代表登入本身已到期。\n\n"
+                      "修復步驟：\n1. 在終端機執行下面的指令，依畫面在瀏覽器完成登入（要選對帳戶）。\n"
+                      "2. 登入完成後，執行驗證指令，看到正常回覆即可。\n"
+                      "3. 不必重啟看板，1 分鐘內自動恢復，這張紅色提示會消失。\n\n"
+                      f"驗證指令：\n{check}"),
+                help_cmd=cmd)
         return
+    attention_clear("cloud-auth")
     if not _CLOUD_STATE["org"]:
         _CLOUD_STATE["org"] = str((_cloud_get(token, "https://api.anthropic.com/api/oauth/profile")
                                    .get("organization") or {}).get("uuid") or "")
@@ -2269,6 +2381,10 @@ def attention_cloud_poll() -> None:
         bucket = str(row.get("status_bucket") or "").replace("SESSION_STATUS_BUCKET_", "")
         status = str(row.get("session_status") or "").replace("SESSION_STATUS_", "").lower()
         unread = bool(row.get("unread"))
+        if status == "archived":
+            attention_clear(key)
+            _CLOUD_PREV.pop(sid, None)
+            continue
         pts = row.get("post_turn_summary") or {}
         need = str(pts.get("needs_action") or "").strip()
         title, url = str(row.get("title") or "專案協調者"), str(row.get("session_url") or "")
@@ -2449,6 +2565,11 @@ def build_dashboard_payload() -> Dict[str, Any]:
         p["hidden"] = tkey in hidden_set
 
     claude_items = discover_claude_sessions(tmux_panes)
+    try:
+        known = {str(c.get("remote_url") or "").rsplit("/", 1)[-1] for c in claude_items}
+        claude_items = claude_items + cloud_only_sessions(known)
+    except Exception:
+        pass
     for ci in claude_items:
         ckey = f"claude:{ci['id']}"
         ci["key"] = ckey
@@ -3442,14 +3563,14 @@ function renderCard(item, kind) {
     (item.tags || []).forEach(t => { tagsHtml += `<span class="tag">#${esc(t)}</span>`; });
     viewUrl = `/view/agy/${encodeURIComponent(item.id)}`;
   } else if (kind === "claude") {
-    const kindLbl = {desktop: "🖥 桌面", rc: "📡 RC", cli: "⌨ 終端機"}[item.kind] || "";
-    const basisLbl = {desktop: "依桌面 app 紀錄", rule: "依規則推測", "session-owner": "依對話記錄（共用登入，可能不準）", manual: "你手動指定", tag: "開啟時的帳戶標籤"}[item.owner_basis] || "未知";
+    const kindLbl = {desktop: "🖥 桌面", rc: "📡 RC", cli: "⌨ 終端機", cloud: "☁️ 純雲端"}[item.kind] || "";
+    const basisLbl = {cloud: "依雲端帳戶（伺服器端，確定）", desktop: "依桌面 app 紀錄", rule: "依規則推測", "session-owner": "依對話記錄（共用登入，可能不準）", manual: "你手動指定", tag: "開啟時的帳戶標籤"}[item.owner_basis] || "未知";
     tagsHtml += `<span class="tag" style="cursor:pointer" data-owner-sid="${esc(item.id)}" data-owner-cur="${esc(item.owner || "")}" title="${esc(basisLbl)}｜點擊可手動指定帳戶">Claude: ${esc(item.owner || "帳戶未知")}${item.owner_basis === "rule" ? "（推測）" : ""}</span>`;
     if (kindLbl) tagsHtml += `<span class="tag">${kindLbl}</span>`;
     if (item.title && item.project) tagsHtml += `<span class="tag">📁 ${esc(item.project)}</span>`;
     if (item.tmux_session) tagsHtml += `<span class="tag">tmux: ${esc(item.tmux_session)}</span>`;
     if (item.remote_url) tagsHtml += `<span class="tag">Remote</span>`;
-    viewUrl = `/view/claude/${encodeURIComponent(item.account)}/${encodeURIComponent(item.id)}`;
+    if (item.kind !== "cloud") viewUrl = `/view/claude/${encodeURIComponent(item.account)}/${encodeURIComponent(item.id)}`;
   } else if (kind === "gemini") {
     tagsHtml += `<span class="tag">Gemini 網頁</span>`;
     viewUrl = `/view/gemini/${encodeURIComponent(item.id)}`;
@@ -3655,7 +3776,7 @@ function render() {
           ? `<span class="lvl-red">🔴 等授權／確認</span>`
           : `<span class="lvl-yellow">🟡 跑完待回應</span>`;
         const card = it ? renderCard(it, it._kind)
-          : `<div class="card"><div class="card-title">${r.url ? `<a href="${esc(r.url)}" target="_blank" rel="noopener">${esc(r.title || r.key)}</a>` : esc(r.title || r.key)}</div><div class="preview">${esc(r.account ? r.account + "｜" : "")}${esc(r.reason || "")}</div></div>`;
+          : `<div class="card"><div class="card-title">${r.url ? `<a href="${esc(r.url)}" target="_blank" rel="noopener">${esc(r.title || r.key)}</a>` : esc(r.title || r.key)}</div><div class="preview">${esc(r.account ? r.account + "｜" : "")}${esc(r.reason || "")}</div>${r.help ? `<div class="card-actions"><button data-help="${esc(r.key)}">🛠 怎麼修復</button></div>` : ""}</div>`;
         return `<div class="att-item ${r.snoozed ? "snoozed" : ""}"><div class="att-bar">${lvl}<span>已等 ${mins} 分</span>` +
           (r.snoozed ? `<span>💤 已暫停提醒</span>` : `<button data-att="snooze" data-key="${esc(r.key)}">稍後 30 分</button>`) +
           `<button data-att="ack" data-key="${esc(r.key)}">✓ 已讀</button></div>${card}</div>`;
@@ -3668,6 +3789,24 @@ function render() {
   staleBtn.style.display = staleItems.length ? "" : "none";
   staleBtn.textContent = `🧹 關閉已封存/隱藏的分頁 (${staleItems.length})`;
   elContent.innerHTML = attHtml + html;
+  elContent.querySelectorAll("button[data-help]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const r = (lastData.attention || []).find(x => x.key === btn.dataset.help);
+      if (!r) return;
+      const dlg = document.createElement("dialog");
+      dlg.style.cssText = "max-width:640px;width:92vw;border-radius:12px;padding:18px;";
+      dlg.innerHTML = `<h3 style="margin:0 0 8px">${esc(r.title || "說明")}</h3>` +
+        `<div style="white-space:pre-wrap;font-size:13px;line-height:1.6">${esc(r.help || "")}</div>` +
+        (r.help_cmd ? `<p style="margin:12px 0 4px;font-size:12px">登入指令：</p><pre style="background:#0001;padding:10px;border-radius:8px;overflow:auto;user-select:all">${esc(r.help_cmd)}</pre>` : "") +
+        `<div style="display:flex;gap:8px;margin-top:12px">${r.help_cmd ? `<button data-copy>複製登入指令</button>` : ""}<button data-close>關閉</button></div>`;
+      document.body.appendChild(dlg);
+      dlg.querySelector("[data-close]").onclick = () => { dlg.close(); dlg.remove(); };
+      const cp = dlg.querySelector("[data-copy]");
+      if (cp) cp.onclick = async () => { try { await navigator.clipboard.writeText(r.help_cmd); cp.textContent = "已複製 ✓"; } catch (e) { cp.textContent = "請手動選取複製"; } };
+      dlg.addEventListener("close", () => dlg.remove());
+      dlg.showModal();
+    });
+  });
   elContent.querySelectorAll("button[data-att]").forEach(btn => {
     btn.addEventListener("click", async () => {
       await fetch("/api/attention", {
