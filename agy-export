@@ -533,11 +533,11 @@ def resolve_title(info: ConversationInfo, title_override: str = "") -> str:
     return clean_title(raw) or info.conversation_id
 
 
-def _extract_task_step_segments(steps: List[Dict[str, Any]]) -> List[List[Dict[str, str]]]:
-    """Return the final state of each distinct update_steps checklist in order."""
-    segments: List[List[Dict[str, str]]] = []
+def _extract_task_step_segments(steps: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Return the final state and last step index of each distinct update_steps checklist."""
+    segments: List[Dict[str, Any]] = []
     prev_titles: set[str] = set()
-    for step in steps:
+    for idx, step in enumerate(steps):
         for tc in step.get("tool_calls") or []:
             if not isinstance(tc, dict) or tc.get("name") != "update_steps":
                 continue
@@ -559,14 +559,14 @@ def _extract_task_step_segments(steps: List[Dict[str, Any]]) -> List[List[Dict[s
                 continue
             curr_titles = {item["title"] for item in parsed}
             if not segments:
-                segments.append(parsed)
+                segments.append({"steps": parsed, "last_step_pos": idx})
             else:
                 overlap = len(prev_titles & curr_titles)
                 min_len = min(len(prev_titles), len(curr_titles))
                 if min_len > 0 and (overlap / min_len) < 0.3:
-                    segments.append(parsed)
+                    segments.append({"steps": parsed, "last_step_pos": idx})
                 else:
-                    segments[-1] = parsed
+                    segments[-1] = {"steps": parsed, "last_step_pos": idx}
             prev_titles = curr_titles
     return segments
 
@@ -574,6 +574,7 @@ def _extract_task_step_segments(steps: List[Dict[str, Any]]) -> List[List[Dict[s
 def _format_task_steps_markdown(
     segments: List[List[Dict[str, str]]],
     vault_root: Optional[Path] = None,
+    heading: str = "### 📋 任務清單（Steps）",
 ) -> List[str]:
     """Render one or more update_steps segments as Markdown task lists."""
     if not segments:
@@ -583,11 +584,11 @@ def _format_task_steps_markdown(
         "in_progress": "/",
         "pending": " ",
     }
-    out = ["## 📋 任務清單（Steps）", ""]
+    out = [heading, ""]
     multi = len(segments) > 1
     for idx, task_steps in enumerate(segments, start=1):
         if multi:
-            out.append(f"### 任務清單 {idx}")
+            out.append(f"#### 任務清單 {idx}")
             out.append("")
         for item in task_steps:
             status = item["status"]
@@ -597,6 +598,33 @@ def _format_task_steps_markdown(
             out.append(f"- [{box}] {title}{suffix}")
         out.append("")
     return out
+
+
+def _resolve_step_anchor_agent(
+    steps: List[Dict[str, Any]],
+    last_step_pos: int,
+    rendered_agents: List[int],
+) -> Optional[int]:
+    """Find the nearest rendered PLANNER_RESPONSE index for a task segment."""
+    if not rendered_agents:
+        return None
+    # Prefer the next rendered agent within the same user turn (up to next USER_INPUT).
+    next_user_pos = len(steps)
+    for pos in range(last_step_pos + 1, len(steps)):
+        if steps[pos].get("type") == "USER_INPUT":
+            next_user_pos = pos
+            break
+    for agent_pos in rendered_agents:
+        if last_step_pos <= agent_pos < next_user_pos:
+            return agent_pos
+    # Otherwise fall back to the most recent rendered agent before last_step_pos.
+    prev_agent: Optional[int] = None
+    for agent_pos in rendered_agents:
+        if agent_pos < last_step_pos:
+            prev_agent = agent_pos
+        else:
+            break
+    return prev_agent if prev_agent is not None else rendered_agents[0]
 
 
 def render_markdown(
@@ -655,16 +683,40 @@ def render_markdown(
         "",
     ])
 
+    anchor_steps_map: Dict[int, List[List[Dict[str, str]]]] = {}
+    unanchored_steps: List[List[Dict[str, str]]] = []
     if include_steps:
-        task_segments = _extract_task_step_segments(steps)
-        lines.extend(_format_task_steps_markdown(task_segments, effective_vault))
+        rendered_agents = [
+            idx
+            for idx, s in enumerate(steps)
+            if s.get("type") == "PLANNER_RESPONSE"
+            and (
+                (include_thinking and (s.get("thinking") or "").strip())
+                or (s.get("content") or "").strip()
+                or (include_tools and (s.get("tool_calls") or []))
+            )
+        ]
+        for seg in _extract_task_step_segments(steps):
+            anchor_idx = _resolve_step_anchor_agent(
+                steps, seg["last_step_pos"], rendered_agents
+            )
+            if anchor_idx is None:
+                unanchored_steps.append(seg["steps"])
+            else:
+                anchor_steps_map.setdefault(anchor_idx, []).append(seg["steps"])
+        if unanchored_steps:
+            lines.extend(
+                _format_task_steps_markdown(
+                    unanchored_steps, effective_vault, heading="## 📋 任務清單（Steps）"
+                )
+            )
 
     system_types = {"SYSTEM_MESSAGE", "EPHEMERAL_MESSAGE", "CONVERSATION_HISTORY", "CHECKPOINT"}
     tool_output_types = {"VIEW_FILE", "CODE_ACTION", "GENERIC", "ERROR_MESSAGE"}
     user_count = 0
     agent_count = 0
 
-    for step in steps:
+    for idx, step in enumerate(steps):
         stype = step.get("type", "")
         content = step.get("content") or ""
         thinking = step.get("thinking") or ""
@@ -716,7 +768,13 @@ def render_markdown(
                 lines.append(f"<sup>{sup_ts}</sup>")
             lines.append("")
             lines.extend(parts)
-            lines.append("")
+            if idx in anchor_steps_map:
+                lines.append("")
+                lines.extend(
+                    _format_task_steps_markdown(anchor_steps_map[idx], effective_vault)
+                )
+            else:
+                lines.append("")
             continue
 
         if stype in tool_output_types:
@@ -2063,11 +2121,15 @@ def _attn_load() -> Dict[str, Dict[str, Any]]:
 
 def attention_set(key: str, kind: str, level: str, account: str = "", reason: str = "",
                   transcript_path: str = "", title: str = "", url: str = "",
-                  help: str = "", help_cmd: str = "") -> None:
+                  help: str = "", help_cmd: str = "", sticky: bool = False) -> None:
+    """sticky: the caller re-reports the same state on every poll, so 已讀 keeps a tombstone
+    and the same level+reason is not raised again until the caller clears the key."""
     now = datetime.now(timezone.utc).timestamp()
     with _ATTN_LOCK:
         data = _attn_load()
         cur = data.get(key)
+        if cur and cur.get("acked") and cur.get("level") == level and cur.get("reason") == reason:
+            return
         if cur and not cur.get("acked") and cur.get("level") == level:
             cur["reason"] = reason or cur.get("reason", "")
             if title:
@@ -2083,7 +2145,7 @@ def attention_set(key: str, kind: str, level: str, account: str = "", reason: st
                 "reason": reason, "transcript_path": transcript_path,
                 "title": title, "url": url, "help": help, "help_cmd": help_cmd,
                 "since": float(cur["since"]) if keep_since else now,
-                "acked": False, "snooze_until": 0.0,
+                "acked": False, "sticky": sticky, "snooze_until": 0.0,
                 "mac_notified": False, "notified_at": 0.0, "notify_count": 0,
             }
         _write_json_file(ATTENTION_PATH, data)
@@ -2106,7 +2168,11 @@ def attention_action(key: str, action: str, minutes: float = 30) -> bool:
         if not rec:
             return False
         if action == "ack":
-            del data[key]
+            if rec.get("sticky"):
+                rec["acked"] = True
+                rec["acked_at"] = datetime.now(timezone.utc).timestamp()
+            else:
+                del data[key]
         elif action == "snooze":
             rec["snooze_until"] = datetime.now(timezone.utc).timestamp() + max(1.0, minutes) * 60
         else:
@@ -2124,6 +2190,11 @@ def attention_list() -> List[Dict[str, Any]]:
         changed = False
         for key in list(data.keys()):
             rec = data[key]
+            if rec.get("acked"):  # tombstone of a sticky 已讀; kept a week so polls don't re-raise it
+                if now - float(rec.get("acked_at") or 0) > 7 * 86400:
+                    del data[key]
+                    changed = True
+                continue
             drop = now - float(rec.get("since") or 0) > _ATTN_EXPIRE.get(rec.get("level"), 43200)
             tp = rec.get("transcript_path") or ""
             if not drop and rec.get("kind") == "claude" and rec.get("level") == "red" and tp:
@@ -2139,6 +2210,8 @@ def attention_list() -> List[Dict[str, Any]]:
         if changed:
             _write_json_file(ATTENTION_PATH, data)
         for rec in data.values():
+            if rec.get("acked"):
+                continue
             item = dict(rec)
             item["snoozed"] = float(rec.get("snooze_until") or 0) > now
             out.append(item)
@@ -2592,10 +2665,11 @@ def attention_cloud_poll() -> None:
             attention_clear(key)
         elif bucket == "BLOCKED" or need:
             attention_set(key, "cloud", "red", account=str(cfg.get("account") or ""),
-                          reason=(need or "等你回應")[:120], title=title, url=url)
+                          reason=(need or "等你回應")[:120], title=title, url=url, sticky=True)
         elif (prev and prev.get("bucket") == "WORKING") or unread:
             attention_set(key, "cloud", "yellow", account=str(cfg.get("account") or ""),
-                          reason=str(pts.get("recent_action") or "一輪跑完")[:120], title=title, url=url)
+                          reason=str(pts.get("recent_action") or "一輪跑完")[:120], title=title, url=url,
+                          sticky=True)
         elif prev and prev.get("unread") and not unread:
             attention_clear(key)
         _CLOUD_PREV[sid] = {"bucket": bucket, "unread": unread}
@@ -2612,7 +2686,8 @@ def attention_cloud_only_poll() -> None:
         if it["status"] == "waiting":
             attention_set(key, "claude", "red", account=str(it.get("owner") or ""),
                           reason=str(it.get("preview") or "等你確認")[:120],
-                          title=str(it.get("title") or ""), url=str(it.get("remote_url") or ""))
+                          title=str(it.get("title") or ""), url=str(it.get("remote_url") or ""),
+                          sticky=True)
             seen.add(key)
         elif key in _CLOUD_WAIT_KEYS:
             attention_clear(key)
