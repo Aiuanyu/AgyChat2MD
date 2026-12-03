@@ -430,8 +430,37 @@ def convert_obsidian_links(text: str, vault_root: Optional[Path]) -> str:
     )
 
 
+QUOTE_BLOCK_RE = re.compile(
+    r"@\[Quote\]\s+is\s+a\s+\[Text Block\]:\s*\n(.*?)(?=\n\n@\[|\s*$)",
+    re.DOTALL,
+)
+ADDITIONAL_META_RE = re.compile(
+    r"<ADDITIONAL_METADATA>(.*?)</ADDITIONAL_METADATA>",
+    re.DOTALL,
+)
+
+
+def _expand_inline_quotes(raw_text: str, body: str) -> str:
+    """Replace @[Quote] placeholders using Text Block entries inside <ADDITIONAL_METADATA>."""
+    if "@[Quote]" not in body:
+        return body
+    quotes: List[str] = []
+    for meta_m in ADDITIONAL_META_RE.finditer(raw_text):
+        for qm in QUOTE_BLOCK_RE.finditer(meta_m.group(1)):
+            q_text = " ".join(qm.group(1).split()).strip()
+            if q_text:
+                quotes.append(q_text)
+    if not quotes:
+        return body
+    for q_text in quotes:
+        if "@[Quote]" not in body:
+            break
+        body = body.replace("@[Quote]", f"`Quote` 「{q_text}」", 1)
+    return body
+
+
 def clean_user_content(text: str, vault_root: Optional[Path] = None) -> str:
-    """Strip metadata tags, unwrap <USER_REQUEST> while keeping surrounding text (e.g. file comments), convert Obs links, and escape <> tags."""
+    """Strip metadata tags, expand @[Quote] inline, unwrap <USER_REQUEST> while keeping surrounding text, convert Obs links, and escape <> tags."""
     stripped = STRIP_TAGS_RE.sub("", text)
     m = USER_REQUEST_RE.search(stripped)
     if m:
@@ -447,6 +476,7 @@ def clean_user_content(text: str, vault_root: Optional[Path] = None) -> str:
         body = "\n\n".join(parts)
     else:
         body = stripped.strip()
+    body = _expand_inline_quotes(text, body)
     body = convert_obsidian_links(body, vault_root)
     return escape_markdown_tags(body)
 
@@ -572,11 +602,11 @@ def _extract_task_step_segments(steps: List[Dict[str, Any]]) -> List[Dict[str, A
 
 
 def _format_task_steps_markdown(
-    segments: List[List[Dict[str, str]]],
+    segments: List[Dict[str, Any]],
     vault_root: Optional[Path] = None,
-    heading: str = "### 📋 任務清單（Steps）",
+    heading_level: str = "###",
 ) -> List[str]:
-    """Render one or more update_steps segments as Markdown task lists."""
+    """Render numbered update_steps segments as Markdown task lists."""
     if not segments:
         return []
     status_box = {
@@ -584,12 +614,12 @@ def _format_task_steps_markdown(
         "in_progress": "/",
         "pending": " ",
     }
-    out = [heading, ""]
-    multi = len(segments) > 1
-    for idx, task_steps in enumerate(segments, start=1):
-        if multi:
-            out.append(f"#### 任務清單 {idx}")
-            out.append("")
+    out: List[str] = []
+    for seg in segments:
+        seq = seg["seq"]
+        task_steps = seg["steps"]
+        out.append(f"{heading_level} 📋 任務清單 {seq}（Steps）")
+        out.append("")
         for item in task_steps:
             status = item["status"]
             box = status_box.get(status, " ")
@@ -683,8 +713,8 @@ def render_markdown(
         "",
     ])
 
-    anchor_steps_map: Dict[int, List[List[Dict[str, str]]]] = {}
-    unanchored_steps: List[List[Dict[str, str]]] = []
+    anchor_steps_map: Dict[int, List[Dict[str, Any]]] = {}
+    unanchored_steps: List[Dict[str, Any]] = []
     if include_steps:
         rendered_agents = [
             idx
@@ -696,18 +726,19 @@ def render_markdown(
                 or (include_tools and (s.get("tool_calls") or []))
             )
         ]
-        for seg in _extract_task_step_segments(steps):
+        for seq, seg in enumerate(_extract_task_step_segments(steps), start=1):
+            numbered_seg = {"seq": seq, "steps": seg["steps"]}
             anchor_idx = _resolve_step_anchor_agent(
                 steps, seg["last_step_pos"], rendered_agents
             )
             if anchor_idx is None:
-                unanchored_steps.append(seg["steps"])
+                unanchored_steps.append(numbered_seg)
             else:
-                anchor_steps_map.setdefault(anchor_idx, []).append(seg["steps"])
+                anchor_steps_map.setdefault(anchor_idx, []).append(numbered_seg)
         if unanchored_steps:
             lines.extend(
                 _format_task_steps_markdown(
-                    unanchored_steps, effective_vault, heading="## 📋 任務清單（Steps）"
+                    unanchored_steps, effective_vault, heading_level="##"
                 )
             )
 
