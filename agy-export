@@ -1540,9 +1540,9 @@ def _claude_desktop_sessions() -> Dict[str, Dict[str, str]]:
     """Claude desktop app keeps its own per-session record: <accountUuid>/<orgUuid>/local_*.json
     (title, auto/user-renamed, and the owning account). Keyed by CLI session id."""
     out: Dict[str, Dict[str, str]] = {}
-    if not CLAUDE_DESKTOP_SESSIONS_DIR.is_dir():
-        return out
-    for f in CLAUDE_DESKTOP_SESSIONS_DIR.glob("*/*/local_*.json"):
+    # Every app profile (Claude, Claude-<name>, ...) keeps its own store; scan them all.
+    roots = [d / "claude-code-sessions" for d in CLAUDE_DESKTOP_SESSIONS_DIR.parent.parent.glob("Claude*")]
+    for f in (f for r in roots if r.is_dir() for f in r.glob("*/*/local_*.json")):
         try:
             mt = f.stat().st_mtime
         except OSError:
@@ -1620,7 +1620,7 @@ def _claude_enrich(sid: str, cwd: str, live: Dict[str, Any], dsk: Dict[str, str]
         "kind": kind, "owner": label, "owner_basis": basis,
         "title": live_title or dsk.get("title") or jsonl_title
         or (cloud_session_title(live.get("bridge_id", "")) if kind == "rc" else ""),
-        "archived": bool(dsk.get("archived")),
+        "archived": bool(dsk.get("archived")) or (bool(bridge_id) and cloud_session_info(bridge_id).get("archived") == "1"),
     }
 
 
@@ -2393,6 +2393,15 @@ def attention_notify_tick() -> None:
         archived_keys |= {f"claude:{sid}" for sid, r in _claude_desktop_sessions().items() if r.get("archived")}
     except Exception:
         pass
+    kinds = _read_json_file(SESSION_KINDS_PATH, {}) or {}
+    for r in attention_list():  # archived on the web only (the desktop record still says active)
+        sid = r["key"][len("claude:"):] if r["key"].startswith("claude:") else ""
+        bridge = str(kinds.get(f"bridge:{sid}") or "") if sid else ""
+        try:
+            if bridge and cloud_session_info(bridge).get("archived") == "1":
+                archived_keys.add(r["key"])
+        except Exception:
+            pass
     active = [r for r in attention_list() if not r["snoozed"] and r["key"] not in archived_keys]
     if not active:
         return
@@ -2532,7 +2541,12 @@ def _cloud_auth(service: str) -> tuple:
     now = datetime.now(timezone.utc).timestamp()
     tok = _CLOUD_TOKENS.get(service)
     if not tok or now - tok[0] > 60:
-        tok = (now, _cloud_token(service))
+        t = _cloud_token(service)
+        dirs = (_read_json_file(CLOUD_CONFIG_PATH, {}) or {}).get("config_dirs") or {}
+        if not t and _CLOUD_STATE["error"] == "token_expired" and service in dirs:
+            _cloud_try_refresh(str(dirs[service]))  # "" = default config dir (no CLAUDE_CONFIG_DIR)
+            t = _cloud_token(service)
+        tok = (now, t)
         _CLOUD_TOKENS[service] = tok
     if not tok[1]:
         return "", "", {}
@@ -2553,16 +2567,18 @@ def cloud_session_info(bridge_id: str) -> Dict[str, str]:
         return {"title": "", "owner": ""}
     now = datetime.now(timezone.utc).timestamp()
     hit = _CLOUD_INFO.get(bridge_id)
-    if hit and now - hit[0] < (900 if hit[1]["owner"] else 300):
+    if hit and now - hit[0] < 300:
         return hit[1]
-    info = {"title": "", "owner": ""}
+    info = {"title": "", "owner": "", "archived": ""}
     for service, label in _cloud_accounts().items():
         try:
             tok, _org, hdr = _cloud_auth(service)
             if not tok:
                 continue
             row = _cloud_get(tok, "https://api.anthropic.com/v1/sessions/" + urllib.parse.quote(bridge_id, safe=""), hdr)
-            info = {"title": str(row.get("title") or "").strip(), "owner": label}
+            # Archiving on the web does not reach the desktop app's own record, so read it here too.
+            arch = "archived" in str(row.get("session_status") or "").lower()
+            info = {"title": str(row.get("title") or "").strip(), "owner": label, "archived": "1" if arch else ""}
             break
         except Exception:
             continue
@@ -2622,17 +2638,20 @@ def cloud_only_sessions(known_bridge_ids: set) -> List[Dict[str, Any]]:
 _CLOUD_ORGS: Dict[str, str] = {}
 
 
-_CLOUD_REFRESH_TS = [0.0]
+_CLOUD_REFRESH_TS: Dict[str, float] = {}
 
 
 def _cloud_try_refresh(config_dir: str) -> None:
     """Run one trivial `claude -p` so the CLI refreshes its own login. At most once per 30 minutes."""
     now = datetime.now(timezone.utc).timestamp()
-    if now - _CLOUD_REFRESH_TS[0] < 1800:
+    if now - _CLOUD_REFRESH_TS.get(config_dir, 0.0) < 1800:
         return
-    _CLOUD_REFRESH_TS[0] = now
+    _CLOUD_REFRESH_TS[config_dir] = now
     env = dict(os.environ)
-    env["CLAUDE_CONFIG_DIR"] = str(Path(config_dir).expanduser())
+    if config_dir:
+        env["CLAUDE_CONFIG_DIR"] = str(Path(config_dir).expanduser())
+    else:  # the default login lives under the un-suffixed keychain item
+        env.pop("CLAUDE_CONFIG_DIR", None)
     try:
         subprocess.run(["claude", "-p", "hi"], env=env, cwd=str(Path.home()),
                        capture_output=True, text=True, timeout=120)
