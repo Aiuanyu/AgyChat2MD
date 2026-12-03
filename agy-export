@@ -1957,9 +1957,9 @@ def update_gemini_report(payload: Dict[str, Any]) -> Dict[str, Any]:
             akey = f"gemini:{str(entry['id']).strip()}"
             badge = str(entry.get("badge") or "")
             if badge == "needs-input":
-                attention_set(akey, "gemini", "red", reason="sidebar:needs-input")
+                attention_set(akey, "gemini", "red", reason="sidebar:needs-input", sticky=True)
             elif badge == "unread":
-                attention_set(akey, "gemini", "yellow", reason="sidebar:unread")
+                attention_set(akey, "gemini", "yellow", reason="sidebar:unread", sticky=True)
             elif badge == "in-progress":
                 # You replied (chat is generating again): no longer waiting on you.
                 attention_clear(akey)
@@ -2163,6 +2163,8 @@ def attention_set(key: str, kind: str, level: str, account: str = "", reason: st
             return
         if cur and not cur.get("acked") and cur.get("level") == level:
             cur["reason"] = reason or cur.get("reason", "")
+            if sticky:
+                cur["sticky"] = True
             if title:
                 cur["title"], cur["url"] = title, url
             if help:
