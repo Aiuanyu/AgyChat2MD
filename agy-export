@@ -2441,20 +2441,96 @@ def attention_notify_tick() -> None:
         _write_json_file(ATTENTION_PATH, data)
 
 
+def _agy_db_steps(db_path: Path) -> Optional[int]:
+    """Return step count from an Agy conversation .db, or None if unreadable."""
+    for qs in ("mode=ro", "mode=ro&immutable=1"):
+        uri = f"file:{urllib.parse.quote(str(db_path))}?{qs}"
+        conn = None
+        try:
+            conn = sqlite3.connect(uri, uri=True, timeout=1.0)
+            row = conn.execute("SELECT count(*) FROM steps").fetchone()
+            return int(row[0]) if row else 0
+        except sqlite3.Error:
+            continue
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+    return None
+
+
+def _agy_conv_files() -> Dict[str, Dict[str, Any]]:
+    """Scan ~/.gemini/*/conversations for .db* and .pb files keyed by conversation ID."""
+    out: Dict[str, Dict[str, Any]] = {}
+    for f in (Path.home() / ".gemini").glob("*/conversations/*"):
+        name = f.name
+        if name.endswith(".pb"):
+            cid, kind = name[:-3], "pb"
+        elif ".db" in name:
+            cid, suffix = name.split(".db", 1)
+            if suffix not in ("", "-wal", "-shm"):
+                continue
+            kind = "db" if suffix == "" else "wal"
+        else:
+            continue
+        if not cid:
+            continue
+        try:
+            st = f.stat()
+        except OSError:
+            continue
+        rec = out.setdefault(
+            cid,
+            {"mtime": 0.0, "db_path": None, "has_pb": False, "source": f.parent.parent.name},
+        )
+        if st.st_mtime > rec["mtime"]:
+            rec["mtime"] = st.st_mtime
+            rec["source"] = f.parent.parent.name
+        if kind == "db":
+            rec["db_path"] = f
+        elif kind == "pb" and st.st_size > 0:
+            rec["has_pb"] = True
+    return out
+
+
+def _agy_is_ghost(
+    cid: str,
+    conv_file: Optional[Dict[str, Any]] = None,
+    db_conv: Optional[ConversationInfo] = None,
+    ann_title: str = "",
+    cached_title: str = "",
+) -> bool:
+    """True for 0-step shell conversations with no .pb backup, no transcript, and no title."""
+    if conv_file and conv_file.get("has_pb"):
+        return False
+    _empty_titles = {"", "Untitled Conversation"}
+    if (ann_title and ann_title not in _empty_titles) or (cached_title and cached_title not in _empty_titles):
+        return False
+    if db_conv and (
+        db_conv.step_count > 0
+        or (db_conv.title and db_conv.title not in _empty_titles)
+        or db_conv.preview
+        or db_conv.transcript_path
+    ):
+        return False
+    if find_transcript(cid):
+        return False
+    db_path = conv_file.get("db_path") if conv_file else None
+    if isinstance(db_path, Path):
+        steps = _agy_db_steps(db_path)
+        if steps is None or steps > 0:
+            return False
+    return True
+
+
 def agy_activity_map(max_age: float = 3.0) -> Dict[str, float]:
-    """cid -> last write time of its conversation DB / WAL under ~/.gemini/*/conversations (no credentials needed)."""
+    """cid -> last write time of its conversation .db*/.pb under ~/.gemini/*/conversations (no credentials needed)."""
     now = datetime.now(timezone.utc).timestamp()
     if now - float(_AGY_ACT_CACHE["ts"]) < max_age:
         return dict(_AGY_ACT_CACHE["map"])
-    out: Dict[str, float] = {}
-    for f in (Path.home() / ".gemini").glob("*/conversations/*.db*"):
-        try:
-            mt = f.stat().st_mtime
-        except OSError:
-            continue
-        cid = f.name.split(".db", 1)[0]
-        if mt > out.get(cid, 0.0):
-            out[cid] = mt
+    out = {cid: float(rec["mtime"]) for cid, rec in _agy_conv_files().items() if rec["mtime"] > 0}
     _AGY_ACT_CACHE.update({"ts": now, "map": out})
     return dict(out)
 
@@ -2469,12 +2545,29 @@ def attention_agy_poll() -> None:
     if not ok:
         # Fallback without the language server: infer from conversation file activity.
         now = datetime.now(timezone.utc).timestamp()
-        archived = {c for c, r in _agy_annotations().items() if r.get("archived")}
-        for cid, mt in agy_activity_map(max_age=0).items():
-            if now - mt > 3600 or cid in archived:
+        ann_all = _agy_annotations()
+        archived = {c for c, r in ann_all.items() if r.get("archived")}
+        conv_files = _agy_conv_files()
+        titles_cache = load_titles_cache()
+        for cid, rec in conv_files.items():
+            mt = float(rec["mtime"])
+            if cid in archived:
+                _AGY_FILE_ACTIVE.pop(cid, None)
+                attention_clear(f"agy:{cid}")
+                continue
+            if now - mt > 3600:
                 _AGY_FILE_ACTIVE.pop(cid, None)
                 continue
             active = (now - mt) < AGY_ACTIVE_SECS
+            if not active and _agy_is_ghost(
+                cid,
+                conv_file=rec,
+                ann_title=str((ann_all.get(cid) or {}).get("title") or ""),
+                cached_title=titles_cache.get(cid, ""),
+            ):
+                _AGY_FILE_ACTIVE.pop(cid, None)
+                attention_clear(f"agy:{cid}")
+                continue
             prev = _AGY_FILE_ACTIVE.get(cid)
             if prev is None and not active and now - mt < AGY_RECENT_SECS:
                 prev = True  # first sighting (e.g. after a service restart): recently stopped => assume it just finished
@@ -2483,6 +2576,20 @@ def attention_agy_poll() -> None:
             elif prev is True:
                 attention_set(f"agy:{cid}", "agy", "yellow", reason="Antigravity 停止寫入（推測已完成）")
             _AGY_FILE_ACTIVE[cid] = active
+        # Also clear any existing attention records for archived or ghost conversations
+        for rec in attention_list():
+            if rec.get("kind") != "agy":
+                continue
+            cid = str(rec.get("key") or "").split("agy:", 1)[-1]
+            if not cid:
+                continue
+            if cid in archived or _agy_is_ghost(
+                cid,
+                conv_file=conv_files.get(cid),
+                ann_title=str((ann_all.get(cid) or {}).get("title") or ""),
+                cached_title=titles_cache.get(cid, ""),
+            ):
+                attention_clear(f"agy:{cid}")
         return
     for cid, st in states.items():
         rs = str(st.get("runState") or "")
@@ -2826,10 +2933,23 @@ def build_dashboard_payload(archive_dir: Optional[Path] = None) -> Dict[str, Any
     ls_connected, live_states = fetch_agy_live_states()
     ann_all = _agy_annotations()
     ann_titles = {cid: r["title"] for cid, r in ann_all.items() if r.get("title")}
+    titles_cache = load_titles_cache()
+    conv_files = _agy_conv_files()
+    all_convs = discover_conversations()
+    convs_by_id = {c.conversation_id: c for c in all_convs}
     agy_items: List[Dict[str, Any]] = []
     seen_agy: set = set()
-    for c in discover_conversations()[:60]:
+    for c in all_convs[:60]:
         if ls_connected and c.conversation_id not in live_states:
+            continue
+        cf = conv_files.get(c.conversation_id)
+        if not ls_connected and not agy_file_active(c.conversation_id) and _agy_is_ghost(
+            c.conversation_id,
+            conv_file=cf,
+            db_conv=c,
+            ann_title=ann_titles.get(c.conversation_id, ""),
+            cached_title=titles_cache.get(c.conversation_id, ""),
+        ):
             continue
         live = live_states.get(c.conversation_id) or {}
         run_state = live.get("runState") or ""
@@ -2845,7 +2965,10 @@ def build_dashboard_payload(archive_dir: Optional[Path] = None) -> Dict[str, Any
             status = "idle"
         seen_agy.add(c.conversation_id)
         title = resolve_title(c, live.get("title") or ann_titles.get(c.conversation_id, ""))
-        updated = _iso_to_utc8(live.get("updateTime") or c.last_modified_time)
+        raw_updated = live.get("updateTime") or ("" if c.last_modified_time.startswith("0001-") else c.last_modified_time)
+        updated = _iso_to_utc8(raw_updated) if raw_updated else ""
+        if not updated and cf and cf.get("mtime"):
+            updated = datetime.fromtimestamp(float(cf["mtime"]), tz=TZ_UTC8).strftime("%Y-%m-%d %H:%M:%S")
         item_key = f"agy:{c.conversation_id}"
         agy_items.append(
             {
@@ -2869,40 +2992,56 @@ def build_dashboard_payload(archive_dir: Optional[Path] = None) -> Dict[str, Any
         if len(agy_items) >= 24:
             break
 
-    # Conversations known to the language server / annotations but absent from summaries DB
-    # (typically Antigravity CLI sessions): show them with annotation titles.
+    # Conversations known to the language server or present on disk (.db / .pb) but absent
+    # from the top-60 summaries DB slice (CLI sessions or agy-db-doctor repaired .pb-only chats).
     extra_ids: List[str] = list(live_states.keys()) if ls_connected else []
     if not ls_connected:
-        recent = []
-        for dbf in (Path.home() / ".gemini").glob("*/conversations/*.db"):
-            try:
-                recent.append((dbf.stat().st_mtime, dbf.stem))
-            except OSError:
-                continue
+        cutoff = datetime.now().timestamp() - 7 * 86400
+        recent = [(float(rec["mtime"]), cid) for cid, rec in conv_files.items() if float(rec["mtime"]) > cutoff]
         recent.sort(reverse=True)
-        extra_ids = [cid for mt, cid in recent[:30] if mt > datetime.now().timestamp() - 7 * 86400]
+        extra_ids = [cid for _, cid in recent[:30]]
     for cid in extra_ids:
         if cid in seen_agy or len(agy_items) >= 36:
+            continue
+        cf = conv_files.get(cid)
+        db_conv = convs_by_id.get(cid)
+        if not ls_connected and not agy_file_active(cid) and _agy_is_ghost(
+            cid,
+            conv_file=cf,
+            db_conv=db_conv,
+            ann_title=ann_titles.get(cid, ""),
+            cached_title=titles_cache.get(cid, ""),
+        ):
             continue
         live = live_states.get(cid) or {}
         run_state = live.get("runState") or ""
         item_key = f"agy:{cid}"
-        title = ann_titles.get(cid) or live.get("title") or cid[:8]
+        src = (db_conv.source if db_conv and db_conv.source else "") or (cf.get("source") if cf else "") or "antigravity-cli"
+        if db_conv:
+            title = resolve_title(db_conv, live.get("title") or ann_titles.get(cid, ""))
+        else:
+            title = titles_cache.get(cid) or ann_titles.get(cid) or live.get("title") or cid[:8]
+        raw_updated = live.get("updateTime") or (
+            "" if (not db_conv or db_conv.last_modified_time.startswith("0001-")) else db_conv.last_modified_time
+        )
+        updated = _iso_to_utc8(raw_updated) if raw_updated else ""
+        if not updated and cf and cf.get("mtime"):
+            updated = datetime.fromtimestamp(float(cf["mtime"]), tz=TZ_UTC8).strftime("%Y-%m-%d %H:%M:%S")
         agy_items.append(
             {
                 "id": cid,
                 "key": item_key,
                 "group": assignments.get(item_key, ""),
                 "title": title,
-                "preview": (live.get("summary") or "")[:140],
-                "source": "antigravity-cli",
+                "preview": (live.get("summary") or (db_conv.preview if db_conv else "") or "")[:140],
+                "source": src,
                 "status": "running" if (run_state == "RUN_STATE_RUNNING" or (not ls_connected and agy_file_active(cid))) else "idle",
                 "run_state": run_state or "UNKNOWN",
                 "tags": live.get("tags") or [],
                 "group_id": live.get("groupId") or "",
-                "url": _agy_conversation_url(cid, "antigravity-cli"),
-                "updated_at": _iso_to_utc8(live.get("updateTime") or "") if live.get("updateTime") else "",
-                "step_count": 0,
+                "url": _agy_conversation_url(cid, src),
+                "updated_at": updated,
+                "step_count": db_conv.step_count if db_conv else 0,
                 "archived": bool((ann_all.get(cid) or {}).get("archived")),
                 "hidden": item_key in hidden_set,
             }
