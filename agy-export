@@ -1888,8 +1888,11 @@ def update_gemini_report(payload: Dict[str, Any]) -> Dict[str, Any]:
         items_map: Dict[str, Dict[str, Any]] = existing.get("items") or {}
         if not isinstance(items_map, dict):
             items_map = {}
+        prev_stream_start_ts = 0.0
         if active_id:
-            prev_active_status = str((items_map.get(active_id) or {}).get("status") or "")
+            prev_item = items_map.get(active_id) or {}
+            prev_active_status = str(prev_item.get("status") or "")
+            prev_stream_start_ts = float(prev_item.get("stream_start_ts") or 0)
 
         if isinstance(sidebar, list):
             for idx, entry in enumerate(sidebar[:80]):
@@ -1925,8 +1928,13 @@ def update_gemini_report(payload: Dict[str, Any]) -> Dict[str, Any]:
                     "sort_ts": prev.get("sort_ts") or (now_epoch - idx * 0.001),
                 }
 
+        stream_start_ts = prev_stream_start_ts
         if active_id:
             prev = items_map.get(active_id) or {}
+            if is_streaming:
+                stream_start_ts = prev_stream_start_ts if prev_active_status == "running" and prev_stream_start_ts else now_epoch
+            else:
+                stream_start_ts = prev_stream_start_ts
             items_map[active_id] = {
                 "id": active_id,
                 "title": active_title or prev.get("title") or active_id,
@@ -1935,6 +1943,7 @@ def update_gemini_report(payload: Dict[str, Any]) -> Dict[str, Any]:
                 "badge": prev.get("badge") or "",
                 "badge_ts": prev.get("badge_ts") or 0,
                 "stream_ts": now_epoch if is_streaming else (prev.get("stream_ts") or 0),
+                "stream_start_ts": stream_start_ts,
                 "snippet": snippet or prev.get("snippet") or "",
                 "updated_at": now_iso,
                 "sort_ts": now_epoch,
@@ -2087,12 +2096,38 @@ def render_claude_reader_html(account: str, session_id: str) -> Optional[str]:
 
 
 def render_agy_reader_html(cid: str, archive_dir: Optional[Path]) -> Optional[str]:
+    info: Optional[ConversationInfo] = None
     try:
         info = resolve_conversation(discover_conversations(), cid)
         vault_root = resolve_vault_root(archive_dir=archive_dir, workspace_uris=info.workspace_uris)
         md = render_markdown(info, title_override="", vault_root=vault_root)
     except Exception:
-        return None
+        vc = _load_agy_voice_chat(cid)
+        if not vc:
+            return None
+        src_label = (info.source if info and info.source else "") or vc["path"].parent.parent.name
+        conv_url = _agy_conversation_url(cid, src_label)
+        blocks: List[str] = [
+            f'<div class="turn"><a class="btn" href="{html.escape(conv_url)}" target="_blank" rel="noopener">↗ 開啟 Antigravity Remote</a></div>'
+        ]
+        for idx, ch in enumerate(vc["chats"], 1):
+            st_u8 = _iso_to_utc8(str(ch.get("startedAt") or ""))
+            sp_u8 = _iso_to_utc8(str(ch.get("stoppedAt") or ""))
+            hdr = f"語音對話 #{idx}" + (f" · {st_u8} ~ {sp_u8}" if st_u8 else "")
+            lines_html: List[str] = [f'<div class="turn"><div class="role">{html.escape(hdr)}</div>']
+            for ln in ch.get("lines") or []:
+                if not isinstance(ln, dict):
+                    continue
+                role = "User" if ln.get("role") == "ROLE_USER" else "Voice"
+                txt = str(ln.get("text") or "").strip()
+                if txt:
+                    lines_html.append(f'<pre><strong>{html.escape(role)}：</strong>{html.escape(txt)}</pre>')
+            summary = str(ch.get("summary") or "").strip()
+            if summary:
+                lines_html.append(f'<pre><em>摘要：{html.escape(summary)}</em></pre>')
+            lines_html.append("</div>")
+            blocks.append("".join(lines_html))
+        return _render_reader_html(vc["title"], f"Antigravity Voice ({src_label}) · {cid}", "".join(blocks))
     title = resolve_title(info, "")
     conv_url = _agy_conversation_url(cid, info.source or "")
     return _render_reader_html(
@@ -2374,7 +2409,11 @@ def send_mac_notification(title: str, body: str) -> None:
         pass
 
 
-def _attention_summary(items: List[Dict[str, Any]]) -> str:
+_MAC_NOTIFY_COOLDOWN: Dict[str, float] = {}
+_MAC_COOLDOWN_SECS = 120.0
+
+
+def _attention_summary(items: List[Dict[str, Any]], include_titles: bool = False) -> str:
     red = sum(1 for r in items if r["level"] == "red")
     yellow = len(items) - red
     parts = []
@@ -2382,7 +2421,22 @@ def _attention_summary(items: List[Dict[str, Any]]) -> str:
         parts.append(f"🔴 {red} 條等你授權／確認")
     if yellow:
         parts.append(f"🟡 {yellow} 條已跑完待回應")
-    return "、".join(parts)
+    summary = "、".join(parts)
+    if include_titles and items:
+        titles = [str(r.get("title") or "").strip() for r in items if str(r.get("title") or "").strip()]
+        if not titles:
+            # Fallback to gemini-web.json titles if attention record title is empty
+            g_items = (_read_json_file(GEMINI_REPORT_PATH, {}) or {}).get("items") or {}
+            for r in items:
+                k = str(r.get("key") or "")
+                if k.startswith("gemini:"):
+                    t = str((g_items.get(k[7:]) or {}).get("title") or "").strip()
+                    if t:
+                        titles.append(t)
+        if titles:
+            first = titles[0][:36]
+            summary += f"：{first}" if len(items) == 1 else f"（{first} 等）"
+    return summary
 
 
 def attention_notify_tick() -> None:
@@ -2411,7 +2465,9 @@ def attention_notify_tick() -> None:
     tg_due: List[Dict[str, Any]] = []
     for r in active:
         if cfg.get("mac_notify") and r["level"] in (cfg.get("mac_levels") or []) and not r.get("mac_notified"):
-            mac_due.append(r)
+            ck = f"{r['key']}:{r['level']}"
+            if now - _MAC_NOTIFY_COOLDOWN.get(ck, 0.0) >= _MAC_COOLDOWN_SECS:
+                mac_due.append(r)
         if (
             r["level"] in (cfg.get("escalate_levels") or [])
             and now - float(r["since"]) >= float(cfg["escalate_after_min"]) * 60
@@ -2423,7 +2479,9 @@ def attention_notify_tick() -> None:
         return
     sent_mac = bool(mac_due)
     if mac_due:
-        send_mac_notification("UAD", _attention_summary(mac_due))
+        send_mac_notification("UAD", _attention_summary(mac_due, include_titles=True))
+        for r in mac_due:
+            _MAC_NOTIFY_COOLDOWN[f"{r['key']}:{r['level']}"] = now
     sent_tg = False
     if tg_due:
         longest = int((now - min(float(r["since"]) for r in tg_due)) / 60)
@@ -2443,7 +2501,7 @@ def attention_notify_tick() -> None:
 
 def _agy_db_steps(db_path: Path) -> Optional[int]:
     """Return step count from an Agy conversation .db, or None if unreadable."""
-    for qs in ("mode=ro", "mode=ro&immutable=1"):
+    for qs in ("mode=ro&immutable=1", "mode=ro"):
         uri = f"file:{urllib.parse.quote(str(db_path))}?{qs}"
         conn = None
         try:
@@ -2470,7 +2528,7 @@ def _agy_conv_files() -> Dict[str, Dict[str, Any]]:
             cid, kind = name[:-3], "pb"
         elif ".db" in name:
             cid, suffix = name.split(".db", 1)
-            if suffix not in ("", "-wal", "-shm"):
+            if suffix not in ("", "-wal"):
                 continue
             kind = "db" if suffix == "" else "wal"
         else:
@@ -2495,6 +2553,55 @@ def _agy_conv_files() -> Dict[str, Dict[str, Any]]:
     return out
 
 
+def _load_agy_voice_chat(cid: str) -> Optional[Dict[str, Any]]:
+    """Load ~/.gemini/*/voice_chats/<cid>.json if present and non-empty."""
+    for vf in sorted((Path.home() / ".gemini").glob(f"*/voice_chats/{cid}.json")):
+        try:
+            data = json.loads(vf.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        chats = [c for c in (data.get("chats") or []) if isinstance(c, dict)]
+        if not chats:
+            continue
+        first_user = ""
+        first_line = ""
+        last_ts = ""
+        last_summary = ""
+        for ch in chats:
+            s = str(ch.get("summary") or "").strip()
+            if s:
+                last_summary = s
+            for ts_key in ("stoppedAt", "startedAt"):
+                t = str(ch.get(ts_key) or "").strip()
+                if t and t > last_ts:
+                    last_ts = t
+            for ln in ch.get("lines") or []:
+                if not isinstance(ln, dict):
+                    continue
+                txt = " ".join(str(ln.get("text") or "").split())
+                if not txt:
+                    continue
+                if not first_line:
+                    first_line = txt
+                if ln.get("role") == "ROLE_USER" and not first_user:
+                    first_user = txt
+                lt = str(ln.get("time") or "").strip()
+                if lt and lt > last_ts:
+                    last_ts = lt
+        raw_title = (first_user or last_summary or first_line)[:48].strip()
+        title = f"🎙️ {raw_title}" if raw_title else f"🎙️ Voice Chat ({cid[:8]})"
+        preview = (last_summary or first_line or "")[:140]
+        updated_at = _iso_to_utc8(last_ts) if last_ts else ""
+        return {
+            "path": vf,
+            "chats": chats,
+            "title": title,
+            "preview": preview,
+            "updated_at": updated_at,
+        }
+    return None
+
+
 def _agy_is_ghost(
     cid: str,
     conv_file: Optional[Dict[str, Any]] = None,
@@ -2502,8 +2609,10 @@ def _agy_is_ghost(
     ann_title: str = "",
     cached_title: str = "",
 ) -> bool:
-    """True for 0-step shell conversations with no .pb backup, no transcript, and no title."""
+    """True for 0-step shell conversations with no .pb backup, no transcript, no voice chat, and no title."""
     if conv_file and conv_file.get("has_pb"):
+        return False
+    if _load_agy_voice_chat(cid):
         return False
     _empty_titles = {"", "Untitled Conversation"}
     if (ann_title and ann_title not in _empty_titles) or (cached_title and cached_title not in _empty_titles):
@@ -2967,6 +3076,16 @@ def build_dashboard_payload(archive_dir: Optional[Path] = None) -> Dict[str, Any
         title = resolve_title(c, live.get("title") or ann_titles.get(c.conversation_id, ""))
         raw_updated = live.get("updateTime") or ("" if c.last_modified_time.startswith("0001-") else c.last_modified_time)
         updated = _iso_to_utc8(raw_updated) if raw_updated else ""
+        preview_txt = (live.get("summary") or c.preview or "")[:140]
+        if title == c.conversation_id or not updated or not preview_txt:
+            vc = _load_agy_voice_chat(c.conversation_id)
+            if vc:
+                if title == c.conversation_id:
+                    title = vc["title"]
+                if not preview_txt:
+                    preview_txt = vc["preview"]
+                if not updated and vc["updated_at"]:
+                    updated = vc["updated_at"]
         if not updated and cf and cf.get("mtime"):
             updated = datetime.fromtimestamp(float(cf["mtime"]), tz=TZ_UTC8).strftime("%Y-%m-%d %H:%M:%S")
         item_key = f"agy:{c.conversation_id}"
@@ -2976,7 +3095,7 @@ def build_dashboard_payload(archive_dir: Optional[Path] = None) -> Dict[str, Any
                 "key": item_key,
                 "group": assignments.get(item_key, ""),
                 "title": title,
-                "preview": (live.get("summary") or c.preview or "")[:140],
+                "preview": preview_txt,
                 "source": c.source or "antigravity",
                 "status": status,
                 "run_state": run_state or "UNKNOWN",
@@ -3025,6 +3144,16 @@ def build_dashboard_payload(archive_dir: Optional[Path] = None) -> Dict[str, Any
             "" if (not db_conv or db_conv.last_modified_time.startswith("0001-")) else db_conv.last_modified_time
         )
         updated = _iso_to_utc8(raw_updated) if raw_updated else ""
+        preview_txt = (live.get("summary") or (db_conv.preview if db_conv else "") or "")[:140]
+        if title in (cid, cid[:8]) or not updated or not preview_txt:
+            vc = _load_agy_voice_chat(cid)
+            if vc:
+                if title in (cid, cid[:8]):
+                    title = vc["title"]
+                if not preview_txt:
+                    preview_txt = vc["preview"]
+                if not updated and vc["updated_at"]:
+                    updated = vc["updated_at"]
         if not updated and cf and cf.get("mtime"):
             updated = datetime.fromtimestamp(float(cf["mtime"]), tz=TZ_UTC8).strftime("%Y-%m-%d %H:%M:%S")
         agy_items.append(
@@ -3033,7 +3162,7 @@ def build_dashboard_payload(archive_dir: Optional[Path] = None) -> Dict[str, Any
                 "key": item_key,
                 "group": assignments.get(item_key, ""),
                 "title": title,
-                "preview": (live.get("summary") or (db_conv.preview if db_conv else "") or "")[:140],
+                "preview": preview_txt,
                 "source": src,
                 "status": "running" if (run_state == "RUN_STATE_RUNNING" or (not ls_connected and agy_file_active(cid))) else "idle",
                 "run_state": run_state or "UNKNOWN",
@@ -4518,7 +4647,7 @@ GEMINI_USERSCRIPT_JS = r"""
 // ==UserScript==
 // @name         Gemini Web Monitor (Unified Dashboard)
 // @namespace    https://github.com/Aiuanyu/AgyChat2MD
-// @version      1.4.0
+// @version      1.5.1
 // @updateURL    http://127.0.0.1:18765/gemini-monitor.user.js
 // @downloadURL  http://127.0.0.1:18765/gemini-monitor.user.js
 // @description  Sync Gemini Web conversation list and active streaming state to local Unified Dashboard
@@ -4530,10 +4659,30 @@ GEMINI_USERSCRIPT_JS = r"""
 (function () {
   "use strict";
   const ENDPOINT = "http://127.0.0.1:18765/api/gemini/report";
+  const SENTINEL_RELOAD_MS = 4 * 60 * 1000;
+  const SENTINEL_IDLE_MS = 60 * 1000;
+  const loadedAt = Date.now();
+  let lastActivityAt = loadedAt;
+
+  function markActivity() {
+    lastActivityAt = Date.now();
+  }
+  ["keydown", "pointerdown", "input"].forEach(ev => {
+    document.addEventListener(ev, markActivity, { passive: true, capture: true });
+  });
 
   function extractChatId(urlStr) {
     const m = String(urlStr || "").match(/\/app\/([A-Za-z0-9_-]+)/);
     return m ? m[1] : "";
+  }
+
+  function hasDraftInput() {
+    const boxes = document.querySelectorAll('rich-textarea .ql-editor, [contenteditable="true"][role="textbox"], textarea');
+    return Array.from(boxes).some(el => (el.value !== undefined ? el.value : el.textContent || "").trim().length > 0);
+  }
+
+  function isSentinelHome() {
+    return /^\/app\/?$/.test(location.pathname) && !extractChatId(location.href) && !location.hash.includes("agy-mode=");
   }
 
   function collectSidebar() {
@@ -4562,7 +4711,12 @@ GEMINI_USERSCRIPT_JS = r"""
 
   function isStreaming() {
     const sel = 'button[aria-label*="Stop" i], button[aria-label*="停止" i], button[aria-label*="中止" i], button.stop, .send-button.stop';
-    return Array.from(document.querySelectorAll(sel)).some(b => b.offsetParent !== null);
+    const ignore = /listen|audio|voice|mic|speak|read|朗讀|播放|語音|麥克風|聆聽/i;
+    return Array.from(document.querySelectorAll(sel)).some(b => {
+      if (b.offsetParent === null) return false;
+      const lbl = b.getAttribute("aria-label") || "";
+      return !ignore.test(lbl);
+    });
   }
 
 
@@ -4613,14 +4767,23 @@ GEMINI_USERSCRIPT_JS = r"""
 
   setTimeout(sendReport, 1500);
   setInterval(sendReport, 5000);
-  // Report the moment streaming starts/stops instead of waiting for the next interval.
+  // Auto-reload the sentinel /app home tab every 4 minutes so sidebar picks up new chats started elsewhere.
+  setInterval(() => {
+    const now = Date.now();
+    if (!isSentinelHome()) return;
+    if (now - loadedAt < SENTINEL_RELOAD_MS) return;
+    if (!document.hidden && now - lastActivityAt < SENTINEL_IDLE_MS) return;
+    if (isStreaming() || hasDraftInput()) return;
+    location.reload();
+  }, 30000);
+  // Report the moment streaming starts/stops instead of waiting for the next interval (debounced to skip transient DOM flickers).
   let obsTimer = null;
   new MutationObserver(() => {
     if (obsTimer) return;
     obsTimer = setTimeout(() => {
       obsTimer = null;
       if (isStreaming() !== lastStreaming) sendReport();
-    }, 400);
+    }, 1000);
   }).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["aria-label", "class", "disabled"] });
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) sendReport();
