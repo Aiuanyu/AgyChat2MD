@@ -20,7 +20,7 @@ from dataclasses import dataclass, asdict
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 GEMINI_DIR = Path.home() / ".gemini"
 CONFIG_PATH = Path.home() / ".config" / "agy-export" / "config.json"
@@ -48,6 +48,10 @@ ZEN_BRIDGE_URL = os.environ.get("ZEN_TABS_BRIDGE_URL", "http://127.0.0.1:27680")
 ICON_DIR = Path.home() / ".config" / "agy-export" / "icons"
 OWNER_OVERRIDES_PATH = Path.home() / ".config" / "agy-export" / "owner-overrides.json"
 SESSION_KINDS_PATH = Path.home() / ".config" / "agy-export" / "session-kinds.json"
+ORCA_DIR = Path.home() / "Library" / "Application Support" / "orca"
+ORCA_ORCH_DB = ORCA_DIR / "orchestration.db"
+ORCA_SESSION_DB = ORCA_DIR / "agent-session-domain.db"
+ORCA_BOTS_DIR = Path.home() / ".orca" / "bots"
 CLAUDE_DESKTOP_SESSIONS_DIR = Path.home() / "Library" / "Application Support" / "Claude" / "claude-code-sessions"
 _ATTN_LOCK = threading.Lock()
 _AGY_PREV_RUN: Dict[str, str] = {}
@@ -902,6 +906,7 @@ def resolve_platform_archive_dirs(agy_dir: Optional[Path] = None) -> Dict[str, O
         "agy": resolved_agy,
         "claude": _pick("claude_archive_dir", "Claude 對話"),
         "gemini": _pick("gemini_archive_dir", "Gemini 對話"),
+        "orca": _pick("orca_archive_dir", "Orca 對話"),
     }
 
 
@@ -933,9 +938,10 @@ def _parse_ts_epoch(raw: str) -> float:
 
 def _extract_archive_id(fm: Dict[str, str]) -> str:
     """Extract canonical conversation/session ID from frontmatter fields."""
-    cid = fm.get("conversation_id", "").strip()
-    if cid:
-        return cid
+    for key in ("conversation_id", "group_id", "session_id"):
+        cid = fm.get(key, "").strip()
+        if cid:
+            return cid
     url = (fm.get("url") or fm.get("conversation_url") or "").strip()
     if not url:
         return ""
@@ -2153,6 +2159,506 @@ def render_gemini_reader_html(chat_id: str) -> Optional[str]:
 
 
 # ---------------------------------------------------------------------------
+# Orca (bot groups + single-bot sessions) discovery, Markdown & Reader
+# ---------------------------------------------------------------------------
+
+_ORCA_RUNTIME_ENV_MAP = {
+    "antigravity": "Anti",
+    "claude": "Code",
+    "codex": "Codex",
+    "cursor": "Cursor",
+    "copilot": "Copilot",
+    "opencode": "OpenCode",
+    "opencode2": "OpenCode",
+    "grok": "Grok",
+    "dsh": "DSH",
+    "pi": "Pi",
+    "omp": "OMP",
+    "muse": "Muse",
+    "zcode": "ZCode",
+}
+
+_ORCA_MODEL_FAMILY_PREFIXES = (
+    ("gemini-", "Gemini"),
+    ("claude-", "Claude"),
+    ("gpt-", "GPT"),
+    ("grok-", "Grok"),
+    ("deepseek-", "DeepSeek"),
+)
+
+
+def _orca_open_ro(db_path: Path) -> sqlite3.Connection:
+    resolved = db_path.expanduser().resolve()
+    if not resolved.exists():
+        raise FileNotFoundError(f"Orca database not found: {resolved}")
+    return sqlite3.connect(f"file:{resolved}?mode=ro", uri=True)
+
+
+def _orca_ms_utc8(ms: Optional[float], fmt: str = "%Y-%m-%d %H:%M:%S +08:00") -> str:
+    if not ms:
+        return ""
+    dt = datetime.fromtimestamp(float(ms) / 1000.0, tz=TZ_UTC8)
+    return dt.strftime(fmt)
+
+
+def _orca_sup_utc8(ms: Optional[float]) -> str:
+    if not ms:
+        return ""
+    dt = datetime.fromtimestamp(float(ms) / 1000.0, tz=TZ_UTC8)
+    return f"{dt:%Y%m%d} {dt.hour}:{dt:%M}"
+
+
+def _orca_title_kebab(text: str) -> str:
+    return "-".join(seg[:1].upper() + seg[1:] if seg else "" for seg in text.split("-"))
+
+
+def _orca_format_model_hashtag(agent: str, model: str) -> str:
+    env = _ORCA_RUNTIME_ENV_MAP.get(agent.strip().lower(), agent.strip().capitalize() if agent.strip() else "")
+    raw_model = model.strip()
+    if "/" in raw_model:
+        _, raw_model = raw_model.rsplit("/", 1)
+    if ":" in raw_model:
+        raw_model = raw_model.split(":", 1)[0]
+    raw_model = re.sub(r"\s+", "-", raw_model)
+    family = ""
+    variant = ""
+    low = raw_model.lower()
+    for prefix, fam in _ORCA_MODEL_FAMILY_PREFIXES:
+        if low.startswith(prefix):
+            family = fam
+            variant = _orca_title_kebab(raw_model[len(prefix):])
+            break
+    if not family and low in {"opus", "sonnet", "fable", "haiku"}:
+        family = "Claude"
+        variant = _orca_title_kebab(raw_model)
+    if not family and raw_model:
+        variant = _orca_title_kebab(raw_model)
+    parts = [p for p in (family, variant, env) if p]
+    return ("#" + "/".join(parts)) if parts else ""
+
+
+def _orca_load_bot_names() -> Dict[str, str]:
+    """Map bot directory slug (e.g. 'geminia') to display name from ~/.orca/bots/*/bot.json."""
+    mapping: Dict[str, str] = {}
+    if not ORCA_BOTS_DIR.is_dir():
+        return mapping
+    for bj in ORCA_BOTS_DIR.glob("*/bot.json"):
+        try:
+            data = json.loads(bj.read_text(encoding="utf-8"))
+            name = str(data.get("name") or "").strip()
+            if name:
+                mapping[bj.parent.name] = name
+        except Exception:
+            pass
+    return mapping
+
+
+def _orca_load_session_models() -> Dict[str, Tuple[str, str]]:
+    mapping: Dict[str, Tuple[str, str]] = {}
+    if not ORCA_SESSION_DB.is_file():
+        return mapping
+    try:
+        with _orca_open_ro(ORCA_SESSION_DB) as con:
+            for sid, rj in con.execute("SELECT session_id, record_json FROM agent_session_records"):
+                try:
+                    rec = json.loads(rj)
+                except Exception:
+                    continue
+                provider = str(rec.get("provider") or "").strip()
+                options = rec.get("options") or {}
+                model = str(options.get("model") or "").strip()
+                if provider or model:
+                    mapping[sid] = (provider, model)
+    except Exception:
+        pass
+    return mapping
+
+
+def _orca_resolve_turn_ts_ms(turn: Dict[str, Any], msg_created_ms: Optional[float]) -> Optional[float]:
+    base_ms = msg_created_ms
+    op_id = str(turn.get("operationId") or "")
+    prefix = op_id.split("-", 1)[0]
+    if prefix.isdigit():
+        base_ms = float(prefix)
+    if base_ms is None:
+        return None
+    dur_ms = turn.get("durationMs")
+    if isinstance(dur_ms, (int, float)):
+        return base_ms + float(dur_ms)
+    return base_ms
+
+
+def _orca_session_bot_name(rec: Dict[str, Any], bot_names: Dict[str, str]) -> str:
+    launch_dir = str(rec.get("launchDirectory") or "").strip()
+    if launch_dir:
+        slug = Path(launch_dir).name
+        if slug in bot_names:
+            return bot_names[slug]
+        return slug
+    return str(rec.get("provider") or "Orca")
+
+
+def discover_orca_items() -> List[Dict[str, Any]]:
+    """Discover Orca bot groups and single-bot sessions (read-only)."""
+    items: List[Dict[str, Any]] = []
+    now_ms = datetime.now(timezone.utc).timestamp() * 1000.0
+
+    # 1. Bot groups from orchestration.db
+    if ORCA_ORCH_DB.is_file():
+        try:
+            with _orca_open_ro(ORCA_ORCH_DB) as con:
+                rows = con.execute("SELECT id, record FROM bot_groups").fetchall()
+                for gid, rec_str in rows:
+                    try:
+                        g = json.loads(rec_str)
+                    except Exception:
+                        continue
+                    g.setdefault("id", gid)
+                    msg_rows = con.execute(
+                        "SELECT record FROM bot_group_messages WHERE group_id = ? ORDER BY sequence",
+                        (gid,),
+                    ).fetchall()
+                    msg_count = len(msg_rows)
+                    last_ms = float(g.get("createdAt") or 0)
+                    last_preview = ""
+                    for (mr,) in msg_rows:
+                        try:
+                            md = json.loads(mr)
+                        except Exception:
+                            continue
+                        ca = float(md.get("createdAt") or 0)
+                        if ca > last_ms:
+                            last_ms = ca
+                        txt = str(md.get("text") or "").strip()
+                        if txt:
+                            last_preview = txt
+                        for t in md.get("turns") or []:
+                            tts = _orca_resolve_turn_ts_ms(t, ca)
+                            if tts and tts > last_ms:
+                                last_ms = tts
+                    members = [str(m.get("botName") or m.get("name") or "") for m in (g.get("members") or []) if isinstance(m, dict)]
+                    members = [m for m in members if m]
+                    title = clean_title(str(g.get("name") or gid))
+                    preview = (f"成員：{', '.join(members)} · {msg_count} 則" if members else f"{msg_count} 則訊息")
+                    if last_preview:
+                        preview = f"{preview}｜{last_preview[:90]}"
+                    items.append({
+                        "id": gid,
+                        "subkind": "group",
+                        "key": f"orca:group:{gid}",
+                        "title": title,
+                        "preview": preview[:140],
+                        "source": "orca:group",
+                        "status": "running" if (last_ms and (now_ms - last_ms) < 25000) else "idle",
+                        "updated_at": _orca_ms_utc8(last_ms, "%Y-%m-%d %H:%M:%S"),
+                        "sort_ts": last_ms / 1000.0 if last_ms else 0.0,
+                        "message_count": msg_count,
+                        "members": members,
+                    })
+        except Exception:
+            pass
+
+    # 2. Single-bot sessions from agent-session-domain.db
+    if ORCA_SESSION_DB.is_file():
+        bot_names = _orca_load_bot_names()
+        try:
+            with _orca_open_ro(ORCA_SESSION_DB) as con:
+                raw_sessions: List[Tuple[str, Dict[str, Any], int, float, str]] = []
+                name_counts: Dict[str, int] = {}
+                for sid, rj in con.execute("SELECT session_id, record_json FROM agent_session_records"):
+                    if sid.startswith("bot-group-member-"):
+                        continue
+                    try:
+                        rec = json.loads(rj)
+                    except Exception:
+                        continue
+                    cnt_row = con.execute(
+                        "SELECT count(*) FROM journal_items WHERE session_id = ? AND kind = 'message' AND message_role IN ('user', 'assistant')",
+                        (sid,),
+                    ).fetchone()
+                    msg_count = int(cnt_row[0] if cnt_row else 0)
+                    if msg_count == 0:
+                        continue
+                    ptitle = rec.get("providerConversationTitle") or {}
+                    raw_name = str(
+                        rec.get("conversationName")
+                        or (ptitle.get("title") if isinstance(ptitle, dict) else "")
+                        or sid[:8]
+                    ).strip()
+                    name_counts[raw_name] = name_counts.get(raw_name, 0) + 1
+                    last_ms = float(rec.get("updatedAt") or rec.get("createdAt") or 0)
+                    last_row = con.execute(
+                        "SELECT payload_json FROM journal_items WHERE session_id = ? AND kind = 'message' AND message_role IN ('user', 'assistant') ORDER BY sequence DESC LIMIT 1",
+                        (sid,),
+                    ).fetchone()
+                    snippet = ""
+                    if last_row and last_row[0]:
+                        try:
+                            lp = json.loads(last_row[0])
+                            obs = float(lp.get("observedAt") or 0)
+                            if obs > last_ms:
+                                last_ms = obs
+                            blks = (lp.get("body") or {}).get("blocks") or []
+                            snippet = " ".join(str(b.get("text") or "") for b in blks if isinstance(b, dict) and b.get("type") == "text").strip()
+                        except Exception:
+                            pass
+                    raw_sessions.append((sid, rec, msg_count, last_ms, raw_name + "\x00" + snippet))
+
+                for sid, rec, msg_count, last_ms, packed in raw_sessions:
+                    raw_name, snippet = packed.split("\x00", 1)
+                    bot_name = _orca_session_bot_name(rec, bot_names)
+                    # Disambiguate repeated system names (e.g. 'Home', 'Tidy-up') across bots
+                    if (name_counts.get(raw_name, 0) > 1 or raw_name in {"Home", "Tidy-up", "Look around"}) and bot_name:
+                        title = clean_title(f"{raw_name}（{bot_name}）")
+                    else:
+                        title = clean_title(raw_name)
+                    prov = str(rec.get("provider") or "").strip()
+                    model = str((rec.get("options") or {}).get("model") or "").strip()
+                    items.append({
+                        "id": sid,
+                        "subkind": "chat",
+                        "key": f"orca:chat:{sid}",
+                        "title": title,
+                        "preview": snippet[:140],
+                        "source": "orca:chat",
+                        "bot_name": bot_name,
+                        "provider": prov,
+                        "model": model,
+                        "status": "running" if (last_ms and (now_ms - last_ms) < 25000) else "idle",
+                        "updated_at": _orca_ms_utc8(last_ms, "%Y-%m-%d %H:%M:%S"),
+                        "sort_ts": last_ms / 1000.0 if last_ms else 0.0,
+                        "message_count": msg_count,
+                    })
+        except Exception:
+            pass
+
+    items.sort(key=lambda x: float(x.get("sort_ts") or 0), reverse=True)
+    return items
+
+
+def render_orca_markdown(
+    subkind: str,
+    item_id: str,
+    include_thinking: bool = False,
+    include_tools: bool = False,
+    vault_root: Optional[Path] = None,
+    convert_wikilinks: bool = True,
+) -> Tuple[str, str]:
+    """Render an Orca bot group or single-bot chat to Markdown. Returns (title, markdown)."""
+    eff_vault = vault_root if convert_wikilinks else None
+    exported_at = datetime.now(TZ_UTC8).strftime("%Y-%m-%d %H:%M:%S +08:00")
+
+    if subkind == "group":
+        session_models = _orca_load_session_models()
+        with _orca_open_ro(ORCA_ORCH_DB) as con:
+            row = con.execute("SELECT id, record FROM bot_groups WHERE id = ?", (item_id,)).fetchone()
+            if not row:
+                raise ValueError(f"Orca bot group '{item_id}' not found.")
+            group = json.loads(row[1])
+            group.setdefault("id", row[0])
+            msg_rows = con.execute(
+                "SELECT sequence, id, record FROM bot_group_messages WHERE group_id = ? ORDER BY sequence",
+                (item_id,),
+            ).fetchall()
+            messages: List[Dict[str, Any]] = []
+            for seq, mid, rec_str in msg_rows:
+                md = json.loads(rec_str)
+                md["_sequence"] = seq
+                md.setdefault("id", mid)
+                messages.append(md)
+
+        title = clean_title(str(group.get("name") or group["id"]))
+        last_ms = float(group.get("createdAt") or 0)
+        for m in messages:
+            ca = float(m.get("createdAt") or 0)
+            if ca > last_ms:
+                last_ms = ca
+            for t in m.get("turns") or []:
+                tts = _orca_resolve_turn_ts_ms(t, ca)
+                if tts and tts > last_ms:
+                    last_ms = tts
+
+        lines: List[str] = [
+            "---",
+            f"title: {yaml_str(title)}",
+            f"group_id: {yaml_str(group['id'])}",
+            'source: "orca-bot-group"',
+            f"created_at: {yaml_str(_orca_ms_utc8(group.get('createdAt')))}",
+            f"last_modified: {yaml_str(_orca_ms_utc8(last_ms))}",
+            f"exported_at: {yaml_str(exported_at)}",
+            f"message_count: {len(messages)}",
+            "---",
+            "",
+            f"# {title}",
+            "",
+        ]
+        user_idx = 0
+        for msg in messages:
+            sup_ts = _orca_sup_utc8(msg.get("createdAt"))
+            author = msg.get("author") or {}
+            author_kind = author.get("kind") or "owner"
+            author_name = author.get("name")
+            raw_txt = (msg.get("text") or "").rstrip()
+            text = convert_obsidian_links(raw_txt, eff_vault) if eff_vault else raw_txt
+            if author_kind == "owner" or text:
+                user_idx += 1
+                author_label = f"User {user_idx}" if author_kind == "owner" and not author_name else f"{author_name or author_kind} {user_idx}"
+                lines.append(f"## 👤 {author_label}")
+                if sup_ts:
+                    lines.append(f"<sup>{sup_ts}</sup>")
+                lines.append("")
+                if text:
+                    lines.append(text)
+                    lines.append("")
+            for turn in msg.get("turns") or []:
+                bot_name = turn.get("botName") or turn.get("botId") or "bot"
+                agent = turn.get("agent") or ""
+                sess_provider, sess_model = session_models.get(turn.get("sessionId") or "", ("", ""))
+                eff_agent = agent or sess_provider
+                outcome = turn.get("outcome") or ""
+                meta_parts = [p for p in [eff_agent, outcome if outcome and outcome != "success" else ""] if p]
+                meta_suffix = f" ({' · '.join(meta_parts)})" if meta_parts else ""
+                turn_num = user_idx if user_idx > 0 else 1
+                lines.append(f"## 🤖 {turn_num} {bot_name}{meta_suffix}")
+                turn_ts = _orca_sup_utc8(_orca_resolve_turn_ts_ms(turn, msg.get("createdAt")))
+                hashtag = _orca_format_model_hashtag(eff_agent, sess_model)
+                sub_parts: List[str] = []
+                if turn_ts:
+                    sub_parts.append(f"<sup>{turn_ts}</sup>")
+                if hashtag:
+                    sub_parts.append(hashtag)
+                if sub_parts:
+                    lines.append(" ".join(sub_parts))
+                lines.append("")
+                if turn.get("revoked"):
+                    lines.append("*(已撤回)*")
+                elif turn.get("error"):
+                    lines.append(f"**Error:** {turn['error']}")
+                else:
+                    raw_reply = (turn.get("reply") or "").rstrip()
+                    reply = convert_obsidian_links(raw_reply, eff_vault) if eff_vault else raw_reply
+                    lines.append(reply if reply else "*(無回覆內容)*")
+                lines.append("")
+        return title, "\n".join(lines).rstrip() + "\n"
+
+    if subkind == "chat":
+        bot_names = _orca_load_bot_names()
+        all_items = {it["id"]: it for it in discover_orca_items() if it.get("subkind") == "chat"}
+        with _orca_open_ro(ORCA_SESSION_DB) as con:
+            row = con.execute("SELECT record_json FROM agent_session_records WHERE session_id = ?", (item_id,)).fetchone()
+            if not row:
+                raise ValueError(f"Orca chat session '{item_id}' not found.")
+            rec = json.loads(row[0])
+            jrows = con.execute(
+                "SELECT kind, message_role, payload_json FROM journal_items WHERE session_id = ? AND hidden = 0 ORDER BY sequence",
+                (item_id,),
+            ).fetchall()
+
+        bot_name = _orca_session_bot_name(rec, bot_names)
+        prov = str(rec.get("provider") or "").strip()
+        model = str((rec.get("options") or {}).get("model") or "").strip()
+        title = (all_items.get(item_id) or {}).get("title") or clean_title(str(rec.get("conversationName") or item_id[:8]))
+        last_ms = float(rec.get("updatedAt") or rec.get("createdAt") or 0)
+        msg_count = 0
+        for kind, role, pj in jrows:
+            if kind == "message" and role in ("user", "assistant"):
+                msg_count += 1
+            if pj:
+                try:
+                    obs = float(json.loads(pj).get("observedAt") or 0)
+                    if obs > last_ms:
+                        last_ms = obs
+                except Exception:
+                    pass
+
+        lines = [
+            "---",
+            f"title: {yaml_str(title)}",
+            f"session_id: {yaml_str(item_id)}",
+            'source: "orca-chat"',
+            f"bot: {yaml_str(bot_name)}",
+            f"agent: {yaml_str(prov)}",
+            f"model: {yaml_str(model)}",
+            f"created_at: {yaml_str(_orca_ms_utc8(rec.get('createdAt')))}",
+            f"last_modified: {yaml_str(_orca_ms_utc8(last_ms))}",
+            f"exported_at: {yaml_str(exported_at)}",
+            f"message_count: {msg_count}",
+            "---",
+            "",
+            f"# {title}",
+            "",
+        ]
+        user_idx = 0
+        hashtag = _orca_format_model_hashtag(prov, model)
+        for kind, role, pj in jrows:
+            if not pj:
+                continue
+            try:
+                p = json.loads(pj)
+            except Exception:
+                continue
+            body = p.get("body") or {}
+            obs_ts = _orca_sup_utc8(p.get("observedAt"))
+            if kind == "message":
+                blocks = body.get("blocks") or []
+                raw_txt = "\n".join(str(b.get("text") or "") for b in blocks if isinstance(b, dict) and b.get("type") == "text").strip()
+                if not raw_txt:
+                    continue
+                txt = convert_obsidian_links(raw_txt, eff_vault) if eff_vault else raw_txt
+                if role == "user":
+                    user_idx += 1
+                    lines.append(f"## 👤 User {user_idx}")
+                    if obs_ts:
+                        lines.append(f"<sup>{obs_ts}</sup>")
+                    lines.append("")
+                    lines.append(txt)
+                    lines.append("")
+                elif role == "assistant":
+                    turn_num = user_idx if user_idx > 0 else 1
+                    meta_suffix = f" ({prov})" if prov else ""
+                    lines.append(f"## 🤖 {turn_num} {bot_name}{meta_suffix}")
+                    sub_parts = []
+                    if obs_ts:
+                        sub_parts.append(f"<sup>{obs_ts}</sup>")
+                    if hashtag:
+                        sub_parts.append(hashtag)
+                    if sub_parts:
+                        lines.append(" ".join(sub_parts))
+                    lines.append("")
+                    lines.append(txt)
+                    lines.append("")
+                elif role == "reasoning" and include_thinking:
+                    lines.append(f"<details>\n<summary>💭 思考過程{f' ({obs_ts})' if obs_ts else ''}</summary>\n\n{txt}\n\n</details>\n")
+            elif kind == "tool-call" and include_tools:
+                tname = str(body.get("toolName") or body.get("name") or "tool")
+                lines.append(f"<details>\n<summary>🔧 {tname}{f' ({obs_ts})' if obs_ts else ''}</summary>\n\n```json\n{json.dumps(body, ensure_ascii=False, indent=2)[:2000]}\n```\n\n</details>\n")
+
+        return title, "\n".join(lines).rstrip() + "\n"
+
+    raise ValueError(f"Unsupported Orca subkind: {subkind}")
+
+
+def render_orca_reader_html(subkind: str, item_id: str, archive_dir: Optional[Path]) -> Optional[str]:
+    try:
+        vault_root = resolve_vault_root(archive_dir=archive_dir)
+        title, md = render_orca_markdown(subkind, item_id, vault_root=vault_root)
+    except Exception:
+        return None
+    dl_url = f"/api/orca/export/{urllib.parse.quote(subkind)}/{urllib.parse.quote(item_id)}?download=1"
+    save_url = f"/api/orca/export/{urllib.parse.quote(subkind)}/{urllib.parse.quote(item_id)}?save=1"
+    toolbar = (
+        '<div class="turn" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">'
+        f'<a class="btn" style="margin-top:0" href="{html.escape(dl_url)}">⬇ 下載 Markdown</a>'
+        f'<button type="button" class="btn" style="margin-top:0;border:none;cursor:pointer;padding:7px 12px;border-radius:8px;background:var(--accent);color:#fff;font-weight:600;font-size:13px;" '
+        f'onclick="(async()=>{{const b=this;b.disabled=true;b.textContent=\'儲存中...\';try{{const r=await fetch(\'{html.escape(save_url)}\');const d=await r.json();b.textContent=d.ok?(\'✓ 已存：\'+d.file):(\'❌ \'+d.error);}}catch(e){{b.textContent=\'❌ 失敗\';}}}})()">💾 存到筆記庫</button>'
+        '</div>'
+    )
+    body = toolbar + f'<div class="turn"><pre>{html.escape(md)}</pre></div>'
+    sub = f"Orca ({'Bot 群組' if subkind == 'group' else '單一對話'}) · {item_id}"
+    return _render_reader_html(title, sub, body)
+
+
+# ---------------------------------------------------------------------------
 # Attention ("waiting on me") store + notifier
 # red = blocked on permission/approval, yellow = turn finished / idle awaiting next prompt
 # ---------------------------------------------------------------------------
@@ -3202,10 +3708,18 @@ def build_dashboard_payload(archive_dir: Optional[Path] = None) -> Dict[str, Any
         gi["group"] = assignments.get(gkey, "")
         gi["hidden"] = gkey in hidden_set
 
+    orca_items = discover_orca_items()
+    for oi in orca_items:
+        okey = str(oi.get("key") or f"orca:{oi.get('subkind', 'chat')}:{oi['id']}")
+        oi["key"] = okey
+        oi["group"] = assignments.get(okey, "")
+        oi["hidden"] = okey in hidden_set
+
     platform_dirs = resolve_platform_archive_dirs(archive_dir)
     agy_idx = scan_archive_index(platform_dirs.get("agy"), ttl=10.0)
     claude_idx = scan_archive_index(platform_dirs.get("claude"), ttl=10.0)
     gemini_idx = scan_archive_index(platform_dirs.get("gemini"), ttl=10.0)
+    orca_idx = scan_archive_index(platform_dirs.get("orca"), ttl=10.0)
 
     def _attach_archive(it: Dict[str, Any], ids: List[str], idx: Optional[Dict[str, Dict[str, Any]]], act_ts: float = 0.0) -> None:
         m = match_archive_status(ids, str(it.get("title") or ""), str(it.get("updated_at") or ""), idx, activity_ts=act_ts)
@@ -3222,6 +3736,8 @@ def build_dashboard_payload(archive_dir: Optional[Path] = None) -> Dict[str, Any
     for it in gemini_items:
         act_ts = max(float(it.get("sort_ts") or 0), float(it.get("badge_ts") or 0))
         _attach_archive(it, [str(it.get("id") or "")], gemini_idx, act_ts=act_ts)
+    for it in orca_items:
+        _attach_archive(it, [str(it.get("id") or "")], orca_idx, act_ts=float(it.get("sort_ts") or 0))
 
     zen_ok, zen_list = zen_tabs()
     if zen_ok:
@@ -3253,6 +3769,7 @@ def build_dashboard_payload(archive_dir: Optional[Path] = None) -> Dict[str, Any
         "antigravity": agy_items,
         "claude": claude_items,
         "gemini": gemini_items,
+        "orca": orca_items,
         "tmux": tmux_panes,
         "attention": attention_list(),
     }
@@ -4122,6 +4639,9 @@ DASHBOARD_HTML = """<!doctype html>
       <option value="claude:default">Claude (default)</option>
       <option value="claude:ghsr">Claude (ghsr)</option>
       <option value="gemini">Gemini 網頁</option>
+      <option value="orca">Orca (全部)</option>
+      <option value="orca:group">Orca 群組</option>
+      <option value="orca:chat">Orca 單一對話</option>
       <option value="tmux">tmux panes</option>
     </select>
     <label style="font-size:12px;display:flex;align-items:center;gap:4px;cursor:pointer;">
@@ -4180,6 +4700,9 @@ function kindIconHtml(kind) {
     const [file, label] = imgs[kind];
     return `<img class="kind-img" src="/icons/${file}" alt="${label}" title="${label}" onerror="this.style.display='none'" />`;
   }
+  if (kind === "orca") {
+    return `<span class="kind-icon" title="Orca" style="background:rgba(168,85,247,0.2);color:#c084fc;">🐋</span>`;
+  }
   return `<span class="kind-icon" title="tmux" style="background:rgba(74,222,128,0.16);color:#4ade80;"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg></span>`;
 }
 
@@ -4214,6 +4737,13 @@ function renderCard(item, kind) {
   } else if (kind === "gemini") {
     tagsHtml += `<span class="tag">Gemini 網頁</span>`;
     viewUrl = `/view/gemini/${encodeURIComponent(item.id)}`;
+  } else if (kind === "orca") {
+    const subLbl = item.subkind === "group" ? "👥 Bot 群組" : "💬 單一對話";
+    tagsHtml += `<span class="tag">${subLbl}</span>`;
+    if (item.bot_name) tagsHtml += `<span class="tag">🤖 ${esc(item.bot_name)}</span>`;
+    if (item.provider) tagsHtml += `<span class="tag">${esc(item.provider)}${item.model ? ` · ${esc(item.model)}` : ""}</span>`;
+    if (item.message_count) tagsHtml += `<span class="tag">${item.message_count} 則</span>`;
+    viewUrl = `/view/orca/${encodeURIComponent(item.subkind || "chat")}/${encodeURIComponent(item.id)}`;
   } else if (kind === "tmux") {
     tagsHtml += `<span class="tag">tmux: ${esc(item.session)}</span><span class="tag">${esc(item.command)}</span>`;
   }
@@ -4238,6 +4768,12 @@ function renderCard(item, kind) {
     const gemDirect = gemUrl.includes("/app/");
     actionsHtml += `<a class="btn" ${gemDirect ? `data-focus="${esc(item.id)}"` : ""} href="${esc(gemUrl || "https://gemini.google.com/")}" target="_blank" rel="noopener">${item.tab_open ? "↗ 切到分頁" : (gemDirect ? "↗ Gemini" : "❌ ↗ Gemini")}</a>`;
   }
+  if (kind === "orca") {
+    const sk = encodeURIComponent(item.subkind || "chat");
+    const oid = encodeURIComponent(item.id);
+    actionsHtml += `<a class="btn" href="/api/orca/export/${sk}/${oid}?download=1">⬇ 下載 MD</a>`;
+    actionsHtml += `<button data-orca-save="${sk}/${oid}">💾 存至筆記庫</button>`;
+  }
   if (item.tab_open) tagsHtml += `<span class="tag" style="background:rgba(56,189,248,0.2);color:var(--accent);" title="瀏覽器目前開著 ${item.tab_open} 個此對話的分頁">🌐 已開分頁</span>`;
   const archMap = {
     none: ["未匯出", "color:var(--muted);"],
@@ -4260,7 +4796,7 @@ function renderCard(item, kind) {
     actionsHtml += `<button class="btn-hide" data-key="${esc(item.key)}" data-hidden="${item.hidden ? "1" : "0"}" title="${item.hidden ? "取消隱藏" : "隱藏此卡片"}">${item.hidden ? "👁️ 顯示" : "🙈 隱藏"}</button>`;
   }
 
-  const title = (kind === "agy" || kind === "gemini") ? item.title : (kind === "claude" ? (item.title || item.project || item.id) : `${item.session} (${item.pane_id})`);
+  const title = (kind === "agy" || kind === "gemini" || kind === "orca") ? item.title : (kind === "claude" ? (item.title || item.project || item.id) : `${item.session} (${item.pane_id})`);
   const sub = kind === "tmux" ? item.cwd : (item.snippet || item.preview || item.cwd || "");
   const timeStr = item.updated_at ? `<span>${esc(item.updated_at)}</span>` : "";
 
@@ -4310,11 +4846,12 @@ function render() {
   const allAgy = (lastData.antigravity || []).map(x => ({...x, _kind: "agy", _srcKey: "antigravity"}));
   const allClaude = (lastData.claude || []).map(x => ({...x, _kind: "claude", _srcKey: `claude:${x.account}`}));
   const allGemini = (lastData.gemini || []).map(x => ({...x, _kind: "gemini", _srcKey: "gemini"}));
+  const allOrca = (lastData.orca || []).map(x => ({...x, _kind: "orca", _srcKey: x.source || `orca:${x.subkind || "chat"}`}));
   const allTmux = (lastData.tmux || []).map(x => ({...x, _kind: "tmux", _srcKey: "tmux", status: "running"}));
 
-  const byKeyAll = new Map([...allAgy, ...allClaude, ...allGemini].map(x => [x.key, x]));
+  const byKeyAll = new Map([...allAgy, ...allClaude, ...allGemini, ...allOrca].map(x => [x.key, x]));
   const counts = { running: 0, waiting: 0, idle: 0 };
-  [...allAgy, ...allClaude, ...allGemini].forEach(x => {
+  [...allAgy, ...allClaude, ...allGemini, ...allOrca].forEach(x => {
     const s = x.status || "idle";
     if (counts[s] !== undefined) counts[s] += 1;
   });
@@ -4334,6 +4871,8 @@ function render() {
     if (fs !== "all" && (x.status || "idle") !== fs) return false;
     if (fsrc === "claude") {
       if (x._kind !== "claude") return false;
+    } else if (fsrc === "orca") {
+      if (x._kind !== "orca") return false;
     } else if (fsrc !== "all" && x._srcKey !== fsrc) {
       return false;
     }
@@ -4368,13 +4907,14 @@ function render() {
   const claudeShown = sortItems(allClaude.filter(matchItem));
   const agyShown = sortItems(allAgy.filter(matchItem));
   const geminiShown = sortItems(allGemini.filter(matchItem));
+  const orcaShown = sortItems(allOrca.filter(matchItem));
   const tmuxShown = sortItems((fsrc === "tmux" || fsrc === "all") ? allTmux.filter(matchItem) : []);
 
   if (viewMode === "group") {
     const byGroup = new Map();
     ((lastData && lastData.groups) || []).forEach(g => byGroup.set(g, []));
     const ungrouped = [];
-    sortItems([...claudeShown, ...agyShown, ...geminiShown, ...tmuxShown]).forEach(item => {
+    sortItems([...claudeShown, ...agyShown, ...geminiShown, ...orcaShown, ...tmuxShown]).forEach(item => {
       if (item.group) {
         if (!byGroup.has(item.group)) byGroup.set(item.group, []);
         byGroup.get(item.group).push(item);
@@ -4403,6 +4943,10 @@ function render() {
     if (agyShown.length) {
       html += `<div class="section-title">Antigravity (${agyShown.length})</div><div class="grid">` +
         agyShown.map(x => renderCard(x, "agy")).join("") + `</div>`;
+    }
+    if (orcaShown.length) {
+      html += `<div class="section-title">Orca 對話與群組 (${orcaShown.length})</div><div class="grid">` +
+        orcaShown.map(x => renderCard(x, "orca")).join("") + `</div>`;
     }
     if (tmuxShown.length) {
       html += `<div class="section-title">tmux Panes (${tmuxShown.length})</div><div class="grid">` +
@@ -4487,6 +5031,24 @@ function render() {
   });
   elContent.querySelectorAll("button[data-view]").forEach(btn => {
     btn.addEventListener("click", () => openFrameModal(btn.dataset.view, btn.dataset.label));
+  });
+  elContent.querySelectorAll("button[data-orca-save]").forEach(btn => {
+    btn.addEventListener("click", async () => {
+      const orig = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = "儲存中...";
+      try {
+        const res = await fetch(`/api/orca/export/${btn.dataset.orcaSave}?save=1`);
+        const d = await res.json();
+        if (!res.ok || !d.ok) throw new Error(d.error || "儲存失敗");
+        btn.textContent = "✓ 已存";
+        await loadDashboard();
+      } catch (err) {
+        btn.textContent = orig;
+        btn.disabled = false;
+        alert(`儲存 Orca 對話失敗：${err.message}`);
+      }
+    });
   });
   elContent.querySelectorAll("button.btn-hide").forEach(btn => {
     btn.addEventListener("click", async () => {
@@ -4942,6 +5504,8 @@ def run_gui(port: int, open_browser: bool = True, archive_dir: Optional[Path] = 
                     html_page = render_claude_reader_html(parts[2], parts[3])
                 elif len(parts) == 3 and parts[1] == "gemini":
                     html_page = render_gemini_reader_html(parts[2])
+                elif len(parts) == 4 and parts[1] == "orca":
+                    html_page = render_orca_reader_html(parts[2], parts[3], archive_dir)
                 if html_page is None:
                     self.send_response(404)
                     self._send_cors()
@@ -4983,7 +5547,7 @@ def run_gui(port: int, open_browser: bool = True, archive_dir: Optional[Path] = 
                 refresh = qs.get("refresh", [""])[0].strip() == "1"
                 if not item_id and url_str:
                     item_id = _extract_archive_id({"url": url_str})
-                if platform not in ("agy", "claude", "gemini"):
+                if platform not in ("agy", "claude", "gemini", "orca"):
                     if "claude.ai" in url_str:
                         platform = "claude"
                     elif "gemini.google.com" in url_str:
@@ -5084,6 +5648,67 @@ def run_gui(port: int, open_browser: bool = True, archive_dir: Optional[Path] = 
                     self.send_header("Content-Type", "application/json; charset=utf-8")
                     self.end_headers()
                     self.wfile.write(err)
+                return
+
+            if parsed.path.startswith("/api/orca/export/"):
+                parts = [urllib.parse.unquote(p) for p in parsed.path.split("/") if p]
+                if len(parts) != 5 or parts[3] not in ("group", "chat"):
+                    self._send_json(400, {"ok": False, "error": "Invalid Orca export path"})
+                    return
+                subkind, item_id = parts[3], parts[4]
+                qs = urllib.parse.parse_qs(parsed.query)
+                try:
+                    vault_root = None if "no_wikilinks" in qs else resolve_vault_root(archive_dir=archive_dir)
+                    title, md = render_orca_markdown(
+                        subkind,
+                        item_id,
+                        include_thinking="thinking" in qs,
+                        include_tools="tools" in qs,
+                        vault_root=vault_root,
+                        convert_wikilinks="no_wikilinks" not in qs,
+                    )
+                except Exception as exc:
+                    if "save" in qs:
+                        self._send_json(404, {"ok": False, "error": str(exc)})
+                    else:
+                        err = str(exc).encode("utf-8")
+                        self.send_response(404)
+                        self._send_cors()
+                        self.send_header("Content-Type", "text/plain; charset=utf-8")
+                        self.end_headers()
+                        self.wfile.write(err)
+                    return
+
+                fname = safe_filename(title)
+                if "save" in qs:
+                    orca_dir = resolve_platform_archive_dirs(archive_dir).get("orca")
+                    if orca_dir is None:
+                        base_agy = resolve_archive_dir()
+                        if base_agy is not None:
+                            orca_dir = base_agy.parent / "Orca 對話"
+                    if orca_dir is None:
+                        self._send_json(400, {"ok": False, "error": "Orca archive directory not configured"})
+                        return
+                    orca_dir.mkdir(parents=True, exist_ok=True)
+                    out_path = orca_dir / fname
+                    out_path.write_text(md, encoding="utf-8")
+                    _ARCHIVE_INDEX_CACHE.pop(str(orca_dir), None)
+                    self._send_json(200, {"ok": True, "file": fname, "path": str(out_path)})
+                    return
+
+                body = md.encode("utf-8")
+                self.send_response(200)
+                self._send_cors()
+                self.send_header("Content-Type", "text/markdown; charset=utf-8")
+                if "download" in qs:
+                    self.send_header(
+                        "Content-Disposition",
+                        f"attachment; filename*=UTF-8''{urllib.parse.quote(fname)}",
+                    )
+                    self.send_header("Access-Control-Expose-Headers", "Content-Disposition")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
                 return
 
             if parsed.path.startswith("/api/export/"):
@@ -5190,6 +5815,18 @@ def main() -> int:
 
     sub.add_parser("notify-test", help="Test Telegram push (auto-discovers chat_id after you message your bot)")
 
+    p_orca = sub.add_parser("orca", help="List or export Orca bot groups and chats")
+    orca_sub = p_orca.add_subparsers(dest="orca_cmd")
+    p_ol = orca_sub.add_parser("list", help="List Orca bot groups and single-bot chats")
+    p_ol.add_argument("-s", "--search", default="", help="Filter by title/bot/ID")
+    p_oe = orca_sub.add_parser("export", help="Export an Orca group or chat to Markdown")
+    p_oe.add_argument("target", help="Orca group/session ID, prefix, or exact/substring title")
+    p_oe.add_argument("-o", "--output", help="Output .md path (use '-' for stdout)")
+    p_oe.add_argument("--include-thinking", action="store_true")
+    p_oe.add_argument("--include-tools", action="store_true")
+    p_oe.add_argument("--vault-dir", help="Obsidian vault root for [[wikilinks]]")
+    p_oe.add_argument("--no-wikilinks", action="store_true")
+
     p_exp = sub.add_parser("export", help="Export a conversation to Markdown")
     p_exp.add_argument("target", help="Conversation ID, unique prefix, or 'latest'")
     p_exp.add_argument("-o", "--output", help="Output .md path (use '-' for stdout)")
@@ -5205,7 +5842,7 @@ def main() -> int:
         parser.print_help()
         return 0
 
-    if sys.argv[1] not in ("list", "gui", "serve", "export", "notify-test", "-h", "--help"):
+    if sys.argv[1] not in ("list", "gui", "serve", "export", "notify-test", "orca", "-h", "--help"):
         if sys.argv[1] == "--gui":
             sys.argv[1] = "gui"
         else:
@@ -5223,6 +5860,61 @@ def main() -> int:
 
     if args.cmd == "notify-test":
         return run_notify_test()
+
+    if args.cmd == "orca":
+        orca_items = discover_orca_items()
+        if args.orca_cmd == "list" or not args.orca_cmd:
+            q = getattr(args, "search", "").lower()
+            for it in orca_items:
+                hay = f"{it['id']} {it['title']} {it.get('bot_name', '')} {it.get('preview', '')}".lower()
+                if q and q not in hay:
+                    continue
+                tag = "group" if it.get("subkind") == "group" else "chat"
+                print(f"{it['id'][:12]}  {it.get('updated_at', '')[:16]}  [{tag}]  {it['title']}")
+            return 0
+        if args.orca_cmd == "export":
+            q = args.target.lower()
+            matches = [
+                it for it in orca_items
+                if it["id"].lower() == q or it["id"].lower().startswith(q) or q in it["title"].lower()
+            ]
+            if not matches:
+                sys.stderr.write(f"No Orca group or chat matching '{args.target}'.\n")
+                return 1
+            if len(matches) > 1:
+                exact = [it for it in matches if it["id"].lower() == q or it["title"].lower() == q]
+                if len(exact) == 1:
+                    matches = exact
+                else:
+                    sys.stderr.write("Ambiguous target, matches:\n" + "\n".join(f"  {it['id']} ({it['title']})" for it in matches[:8]) + "\n")
+                    return 1
+            chosen = matches[0]
+            out_target = Path(args.output) if args.output and args.output != "-" else None
+            vault_root = None if args.no_wikilinks else resolve_vault_root(
+                cli_vault=args.vault_dir,
+                archive_dir=resolve_archive_dir(),
+                output_path=out_target,
+            )
+            title, md = render_orca_markdown(
+                str(chosen.get("subkind") or "chat"),
+                str(chosen["id"]),
+                include_thinking=args.include_thinking,
+                include_tools=args.include_tools,
+                vault_root=vault_root,
+                convert_wikilinks=not args.no_wikilinks,
+            )
+            if args.output == "-":
+                sys.stdout.write(md)
+                sys.stdout.flush()
+            else:
+                out_path = Path(args.output) if args.output else Path(safe_filename(title))
+                if out_path.exists():
+                    sys.stderr.write(f"Refusing to overwrite existing file: {out_path}\n")
+                    return 1
+                out_path.write_text(md, encoding="utf-8")
+                print(f"Exported to {out_path}")
+            return 0
+        return 0
 
     convs = discover_conversations()
 
