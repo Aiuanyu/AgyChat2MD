@@ -2428,6 +2428,7 @@ def discover_orca_items() -> List[Dict[str, Any]]:
                         "updated_at": _orca_ms_utc8(last_ms, "%Y-%m-%d %H:%M:%S"),
                         "sort_ts": last_ms / 1000.0 if last_ms else 0.0,
                         "message_count": msg_count,
+                        "maintenance": raw_name in {"Look around", "Tidy-up"},
                     })
         except Exception:
             pass
@@ -4647,6 +4648,9 @@ DASHBOARD_HTML = """<!doctype html>
     <label style="font-size:12px;display:flex;align-items:center;gap:4px;cursor:pointer;">
       <input type="checkbox" id="opt-hidden" /> 顯示已隱藏／封存
     </label>
+    <label style="font-size:12px;display:flex;align-items:center;gap:4px;cursor:pointer;" title="預設收整 Look around 與 Tidy-up 等 Orca 維護性質對話">
+      <input type="checkbox" id="opt-orca-maint" /> <span id="lbl-orca-maint">顯示 Orca 維護性質對話</span>
+    </label>
   </div>
 </header>
 <main id="content"><div class="empty">載入中...</div></main>
@@ -4672,6 +4676,8 @@ const elSort = document.getElementById("f-sort");
 const elStatus = document.getElementById("f-status");
 const elSource = document.getElementById("f-source");
 const elHidden = document.getElementById("opt-hidden");
+const elOrcaMaint = document.getElementById("opt-orca-maint");
+const lblOrcaMaint = document.getElementById("lbl-orca-maint");
 const elAuto = document.getElementById("opt-auto");
 const dlg = document.getElementById("dlg");
 const dlgTitle = document.getElementById("dlg-title");
@@ -4868,6 +4874,7 @@ function render() {
 
   function matchItem(x) {
     if (!elHidden.checked && (x.hidden || x.archived)) return false;
+    if (x._kind === "orca" && x.maintenance && !elOrcaMaint.checked) return false;
     if (fs !== "all" && (x.status || "idle") !== fs) return false;
     if (fsrc === "claude") {
       if (x._kind !== "claude") return false;
@@ -4908,6 +4915,10 @@ function render() {
   const agyShown = sortItems(allAgy.filter(matchItem));
   const geminiShown = sortItems(allGemini.filter(matchItem));
   const orcaShown = sortItems(allOrca.filter(matchItem));
+  const maintCount = allOrca.filter(x => x.maintenance).length;
+  if (lblOrcaMaint) {
+    lblOrcaMaint.textContent = maintCount ? `顯示 Orca 維護性質對話 (${maintCount})` : "顯示 Orca 維護性質對話";
+  }
   const tmuxShown = sortItems((fsrc === "tmux" || fsrc === "all") ? allTmux.filter(matchItem) : []);
 
   if (viewMode === "group") {
@@ -5194,6 +5205,7 @@ elSort.addEventListener("change", render);
 elStatus.addEventListener("change", render);
 elSource.addEventListener("change", render);
 elHidden.addEventListener("change", render);
+elOrcaMaint.addEventListener("change", render);
 
 loadDashboard();
 setInterval(() => {
