@@ -3239,17 +3239,18 @@ def _cloud_token(service: str) -> str:
     return str(oauth.get("accessToken") or "")
 
 
-def _cloud_get(token: str, url: str, extra: Optional[Dict[str, str]] = None) -> Any:
+def _cloud_get(token: str, url: str, extra: Optional[Dict[str, str]] = None, timeout: float = 4.0) -> Any:
     headers = {"Authorization": "Bearer " + token, "anthropic-beta": "oauth-2025-04-20",
                "User-Agent": "python-client"}
     headers.update(extra or {})
-    with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=15) as resp:
+    with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
 _CLOUD_INFO: Dict[str, tuple] = {}
+_CLOUD_INFO_INFLIGHT: set = set()
 _CLOUD_TOKENS: Dict[str, tuple] = {}
-_CLOUD_LIST: Dict[str, Any] = {"ts": 0.0, "rows": []}
+_CLOUD_LIST: Dict[str, Any] = {"ts": 0.0, "rows": [], "refreshing": False}
 
 
 def _cloud_accounts() -> Dict[str, str]:
@@ -3269,8 +3270,8 @@ def _cloud_auth(service: str) -> tuple:
         t = _cloud_token(service)
         dirs = (_read_json_file(CLOUD_CONFIG_PATH, {}) or {}).get("config_dirs") or {}
         if not t and _CLOUD_STATE["error"] == "token_expired" and service in dirs:
-            _cloud_try_refresh(str(dirs[service]))  # "" = default config dir (no CLAUDE_CONFIG_DIR)
-            t = _cloud_token(service)
+            # Refresh in background so /api/dashboard never blocks up to 120s on `claude -p`.
+            threading.Thread(target=_cloud_try_refresh, args=(str(dirs[service]),), daemon=True).start()
         tok = (now, t)
         _CLOUD_TOKENS[service] = tok
     if not tok[1]:
@@ -3284,16 +3285,8 @@ def _cloud_auth(service: str) -> tuple:
                          "x-organization-uuid": org}
 
 
-def cloud_session_info(bridge_id: str) -> Dict[str, str]:
-    """Ask each configured account's token for this Remote Control session (read-only, cached).
-    The account whose token gets a 200 owns the session; the server is the authority.
-    Returns {"title", "owner"} (empty strings when unknown)."""
-    if not bridge_id:
-        return {"title": "", "owner": ""}
+def _fetch_cloud_session_info_sync(bridge_id: str) -> Dict[str, str]:
     now = datetime.now(timezone.utc).timestamp()
-    hit = _CLOUD_INFO.get(bridge_id)
-    if hit and now - hit[0] < 300:
-        return hit[1]
     info = {"title": "", "owner": "", "archived": ""}
     for service, label in _cloud_accounts().items():
         try:
@@ -3301,38 +3294,71 @@ def cloud_session_info(bridge_id: str) -> Dict[str, str]:
             if not tok:
                 continue
             row = _cloud_get(tok, "https://api.anthropic.com/v1/sessions/" + urllib.parse.quote(bridge_id, safe=""), hdr)
-            # Archiving on the web does not reach the desktop app's own record, so read it here too.
             arch = "archived" in str(row.get("session_status") or "").lower()
             info = {"title": str(row.get("title") or "").strip(), "owner": label, "archived": "1" if arch else ""}
             break
         except Exception:
             continue
     _CLOUD_INFO[bridge_id] = (now, info)
+    _CLOUD_INFO_INFLIGHT.discard(bridge_id)
     return info
+
+
+def cloud_session_info(bridge_id: str) -> Dict[str, str]:
+    """Ask each configured account's token for this Remote Control session (read-only, non-blocking).
+    Returns cached/batch info immediately and refreshes misses in the background so /api/dashboard never stalls."""
+    if not bridge_id:
+        return {"title": "", "owner": ""}
+    now = datetime.now(timezone.utc).timestamp()
+    hit = _CLOUD_INFO.get(bridge_id)
+    if hit and now - hit[0] < 300:
+        return hit[1]
+    # Check batch session list cache first to avoid N+1 HTTP calls per bridge_id
+    for r in _CLOUD_LIST.get("rows") or ():
+        if str(r.get("id") or "") == bridge_id:
+            arch = "archived" in str(r.get("session_status") or "").lower()
+            info = {"title": str(r.get("title") or "").strip(), "owner": str(r.get("_owner") or ""), "archived": "1" if arch else ""}
+            _CLOUD_INFO[bridge_id] = (now, info)
+            return info
+    if bridge_id not in _CLOUD_INFO_INFLIGHT:
+        _CLOUD_INFO_INFLIGHT.add(bridge_id)
+        threading.Thread(target=_fetch_cloud_session_info_sync, args=(bridge_id,), daemon=True).start()
+    return hit[1] if hit else {"title": "", "owner": "", "archived": ""}
 
 
 def cloud_session_title(bridge_id: str) -> str:
     return cloud_session_info(bridge_id)["title"]
 
 
+def _refresh_cloud_list_sync() -> List[Dict[str, Any]]:
+    rows: List[Dict[str, Any]] = []
+    for service, label in _cloud_accounts().items():
+        try:
+            tok, _org, hdr = _cloud_auth(service)
+            if not tok:
+                continue
+            for r in _cloud_get(tok, "https://api.anthropic.com/v1/sessions?limit=100", hdr).get("data") or []:
+                r["_owner"] = label
+                rows.append(r)
+        except Exception:
+            continue
+    _CLOUD_LIST.update({"ts": datetime.now(timezone.utc).timestamp(), "rows": rows, "refreshing": False})
+    return rows
+
+
 def cloud_only_sessions(known_bridge_ids: set) -> List[Dict[str, Any]]:
     """Sessions that run in Anthropic's cloud sandbox (no local transcript), for every configured account."""
     now = datetime.now(timezone.utc).timestamp()
-    if now - float(_CLOUD_LIST["ts"]) < 60:
+    age = now - float(_CLOUD_LIST["ts"])
+    if age < 60:
         rows = list(_CLOUD_LIST["rows"])
+    elif _CLOUD_LIST["ts"] > 0:
+        rows = list(_CLOUD_LIST["rows"])
+        if not _CLOUD_LIST.get("refreshing"):
+            _CLOUD_LIST["refreshing"] = True
+            threading.Thread(target=_refresh_cloud_list_sync, daemon=True).start()
     else:
-        rows = []
-        for service, label in _cloud_accounts().items():
-            try:
-                tok, _org, hdr = _cloud_auth(service)
-                if not tok:
-                    continue
-                for r in _cloud_get(tok, "https://api.anthropic.com/v1/sessions?limit=100", hdr).get("data") or []:
-                    r["_owner"] = label
-                    rows.append(r)
-            except Exception:
-                continue
-        _CLOUD_LIST.update({"ts": now, "rows": rows})
+        rows = _refresh_cloud_list_sync()
     cutoff = (datetime.now(timezone.utc) - timedelta(days=14)).isoformat()
     out: List[Dict[str, Any]] = []
     for r in rows:
@@ -5093,7 +5119,7 @@ async function loadDashboard() {
   if (window.__dashLoading) return;
   window.__dashLoading = true;
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 8000);
+  const timer = setTimeout(() => ctrl.abort(), 12000);
   try {
     const res = await fetch("/api/dashboard", { signal: ctrl.signal, cache: "no-store" });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -5545,8 +5571,13 @@ def run_gui(port: int, open_browser: bool = True, archive_dir: Optional[Path] = 
             if parsed.path == "/api/dashboard":
                 try:
                     self._send_json(200, build_dashboard_payload(archive_dir))
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
                 except Exception as exc:
-                    self._send_json(500, {"ok": False, "error": str(exc)})
+                    try:
+                        self._send_json(500, {"ok": False, "error": str(exc)})
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
                 return
 
             if parsed.path == "/api/archive-status":
