@@ -43,3 +43,10 @@ Git author for this repo: `Aiuanyu <aiuanyu777@gmail.com>`
 - `/dashboard` pins the section at the top, sets `(N) 待回應` in the tab title and a count favicon badge.
 - Notifier (`attention_notify_tick`, every 20s) reads `~/.config/agy-export/notify.json` (never committed; defaults in `NOTIFY_DEFAULTS`): macOS notification for `mac_levels`, then Telegram escalation for `escalate_levels` after `escalate_after_min`, repeating every `repeat_every_min` up to `max_repeats`, silent during `quiet_hours` (UTC+8). **Telegram text is generic counts only — never put conversation titles/content in push messages.**
 - Telegram setup: create a bot with BotFather, put `{"telegram_bot_token": "..."}` in `notify.json`, message the bot once, then run `agy-export notify-test` (auto-discovers and saves `telegram_chat_id`, sends a test).
+
+## Auto export (`POST /api/autoexport`)
+
+- Idle browser tabs post Markdown; files go to `auto_export_dir` (default: `自動匯出/` next to `archive_dir`), one file per conversation, `<title>__<hash>.md`.
+- Requires `X-AutoExport-Token` (`~/.config/agy-export/auto_export_token`); web-page Origins and non-loopback Hosts are rejected. Keep it that way: this route writes files.
+- A capture shorter than 60% of the saved file is rejected (half-loaded page guard).
+- `GET /autoexport/<name>.user.js` serves locally built userscripts that contain the token. Never add CORS headers to it, and never commit built scripts.
