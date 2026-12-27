@@ -1549,7 +1549,22 @@ CLAUDE_APP_TOOL = {
 
 
 def run_claude_app_mcp(container: str) -> int:
-    """Stdio MCP server exposing one tool."""
+    return run_export_mcp(CLAUDE_APP_TOOL, lambda title: export_claude_app_chat(container, title))
+
+
+GEMINI_APP_TOOL = {
+    "name": "export_this_chat",
+    "description": (
+        "Export the current Gemini chat to the user's Markdown vault. Use when the user says "
+        "「更新匯出這個對話」「匯出本對話」「把這串存下來」 or \"export this chat\". Call without arguments first. "
+        "Then tell the user the exported chat's title and last update time so they can check it is the right "
+        "one; the reply being written now is not included. If it returns a list, ask the user; never pick for them."),
+    "inputSchema": CLAUDE_APP_TOOL["inputSchema"],
+}
+
+
+def run_export_mcp(tool: Dict[str, Any], export: Any) -> int:
+    """Stdio MCP server exposing one tool; export(title) returns the result dict."""
     for line in sys.stdin:
         try:
             req = json.loads(line)
@@ -1566,11 +1581,11 @@ def run_claude_app_mcp(container: str) -> int:
         elif method == "ping":
             reply["result"] = {}
         elif method == "tools/list":
-            reply["result"] = {"tools": [CLAUDE_APP_TOOL]}
-        elif method == "tools/call" and req.get("params", {}).get("name") == CLAUDE_APP_TOOL["name"]:
+            reply["result"] = {"tools": [tool]}
+        elif method == "tools/call" and req.get("params", {}).get("name") == tool["name"]:
             args = req["params"].get("arguments") or {}
             try:
-                result = export_claude_app_chat(container, str(args.get("title") or ""))
+                result = export(str(args.get("title") or ""))
                 failed = not result["ok"] and result["status"] != "ask"
             except Exception as err:
                 result, failed = {"ok": False, "error": str(err)}, True
@@ -1631,7 +1646,9 @@ def render_gemini_web_markdown(chat_id: str, title: str, turns: List[Dict[str, A
     for t in turns:
         ts = t.get("secs", 0) * 1000
         messages.append({"role": "user", "ts": ts, "text": t.get("user", "")})
-        messages.append({"role": "assistant", "ts": ts, "text": t.get("reply", ""), "model": t.get("model", "")})
+        # Suggestion chips are Gemini UI, not part of the reply.
+        reply = re.sub(r"\s*<ElicitationsGroup\b.*?</ElicitationsGroup>", "", t.get("reply", ""), flags=re.S)
+        messages.append({"role": "assistant", "ts": ts, "text": reply, "model": t.get("model", "")})
     first = next((m["text"].strip().split("\n")[0][:40] for m in messages if m["role"] == "user" and m["text"].strip()), "")
     title = clean_title(title) or clean_title(first) or chat_id
     markdown = render_chat_markdown("agy-export gemini-web", title, chat_id, messages, "", "Chat",
@@ -1639,7 +1656,8 @@ def render_gemini_web_markdown(chat_id: str, title: str, turns: List[Dict[str, A
     return title, markdown, int(re.search(r"^message_count: (\d+)$", markdown, re.M).group(1))
 
 
-def export_gemini_chat(title: str = "", out_root: Optional[Path] = None) -> Dict[str, Any]:
+def export_gemini_chat(title: str = "", out_root: Optional[Path] = None,
+                       stale_min: Optional[float] = None) -> Dict[str, Any]:
     """Export the most recently used Gemini web chat (or the one named by title)."""
     root = out_root or resolve_autoexport_dir()
     if root is None:
@@ -1647,7 +1665,7 @@ def export_gemini_chat(title: str = "", out_root: Optional[Path] = None) -> Dict
     with ClaudeWebTab(BrowserKit(), "", "https://gemini.google.com/app") as tab:
         rows = [dict(r, updated_at=datetime.fromtimestamp(r["secs"], timezone.utc).isoformat())
                 for r in tab.run(_GEMINI_LIST_JS)["rows"]]
-        chat, question = pick_claude_chat(rows, title, stale_min=None)
+        chat, question = pick_claude_chat(rows, title, stale_min=stale_min)
         if chat is None:
             return {"ok": False, "status": "ask", "error": question}
         turns = tab.run(_GEMINI_FETCH_JS, {"id": chat["id"]})["turns"]
@@ -6895,6 +6913,8 @@ def main() -> int:
     p_app = sub.add_parser("claude-app-mcp", help="MCP server (stdio) that exports the current Claude app chat")
     p_app.add_argument("--container", default="", help="Browser container signed in to this app's account")
 
+    sub.add_parser("gemini-app-mcp", help="MCP server (stdio) that exports the current Gemini app chat")
+
     p_web = sub.add_parser("web-export", help="Export the latest chat of a web app through a background tab")
     p_web.add_argument("site", choices=["gemini"])
     p_web.add_argument("--title", default="", help="Pick the chat by title instead of the most recent one")
@@ -6929,7 +6949,7 @@ def main() -> int:
         parser.print_help()
         return 0
 
-    if sys.argv[1] not in ("list", "gui", "serve", "export", "notify-test", "orca", "autoexport-token", "access", "export-current", "claude-app-mcp", "web-export", "-h", "--help"):
+    if sys.argv[1] not in ("list", "gui", "serve", "export", "notify-test", "orca", "autoexport-token", "access", "export-current", "claude-app-mcp", "gemini-app-mcp", "web-export", "-h", "--help"):
         if sys.argv[1] == "--gui":
             sys.argv[1] = "gui"
         else:
@@ -6939,6 +6959,10 @@ def main() -> int:
 
     if args.cmd == "claude-app-mcp":
         return run_claude_app_mcp(args.container)
+
+    if args.cmd == "gemini-app-mcp":
+        return run_export_mcp(GEMINI_APP_TOOL,
+                              lambda title: export_gemini_chat(title, stale_min=CLAUDE_APP_STALE_MIN))
 
     if args.cmd == "web-export":
         try:
