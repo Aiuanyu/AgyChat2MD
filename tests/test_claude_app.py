@@ -1,0 +1,50 @@
+import importlib.machinery
+import importlib.util
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+
+_loader = importlib.machinery.SourceFileLoader("agy_export", str(Path(__file__).resolve().parents[1] / "agy-export"))
+_spec = importlib.util.spec_from_loader("agy_export", _loader)
+agy = importlib.util.module_from_spec(_spec)
+import sys
+sys.modules["agy_export"] = agy
+_loader.exec_module(agy)
+
+NOW = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
+
+
+def chat(name, hhmm):
+    return {"name": name, "uuid": name, "org": "o", "updated_at": f"2026-01-01T{hhmm}:00Z"}
+
+
+class PickChatTest(unittest.TestCase):
+    def test_single_recent_chat_is_picked(self):
+        found, msg = agy.pick_claude_chat([chat("old", "09:00"), chat("new", "11:59")], now=NOW)
+        self.assertEqual((found["name"], msg), ("new", ""))
+
+    def test_two_active_chats_are_not_guessed(self):
+        found, msg = agy.pick_claude_chat([chat("a", "11:57"), chat("b", "11:59")], now=NOW)
+        self.assertIsNone(found)
+        self.assertIn("a", msg)
+
+    def test_stale_newest_is_not_guessed(self):
+        self.assertIsNone(agy.pick_claude_chat([chat("a", "09:00")], now=NOW)[0])
+
+    def test_title_selects_and_reports_ambiguity(self):
+        rows = [chat("Trip plan", "11:58"), chat("Trip", "11:59")]
+        self.assertEqual(agy.pick_claude_chat(rows, "trip", NOW)[0]["name"], "Trip")
+        self.assertIsNone(agy.pick_claude_chat(rows, "tri", NOW)[0])
+        self.assertIsNone(agy.pick_claude_chat(rows, "nothing", NOW)[0])
+
+    def test_render_keeps_text_only_turns(self):
+        title, md, count = agy.render_claude_app_markdown("id1", "", [
+            {"role": "user", "ts": "2026-01-01T00:00:00Z", "text": "hello"},
+            {"role": "assistant", "ts": "", "text": ""},
+        ])
+        self.assertEqual((title, count), ("hello", 1))
+        self.assertIn("## User (2026-01-01 08:00)", md)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -60,3 +60,10 @@ Every request passes `check_access` (`Handler.parse_request`) before routing. Re
 - CLI: `agy-export access list|blocked|allow|remove|mode`. `mode observe` logs without blocking.
 - GM_xmlhttpRequest under Violentmonkey on Firefox sends no `Origin` and `Sec-Fetch-Site: same-origin`; other managers may differ, check `access blocked` first.
 - Tests: `python3 -B -m unittest discover -s tests`.
+
+## Claude app chats (`agy-export claude-app-mcp --container <name>`)
+
+- Stdio MCP server with one tool, `export_this_chat`. It opens a background claude.ai tab through a local browser-kit server, exports the most recently updated chat into the `Claude/` auto export folder, and closes the tab.
+- The account is chosen by `--container` in each app's config (empty = default container), never by the model.
+- It asks instead of guessing when the newest chat is stale or two chats were active within minutes. Tool results must not include chat content.
+
