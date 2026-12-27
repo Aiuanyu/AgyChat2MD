@@ -1095,14 +1095,14 @@ def account_tag_for_claude_code(session_id: str) -> str:
 def model_segment(model: str) -> str:
     """'claude-sonnet-5-6[1m]' -> 'Sonnet-5-6'; unknown or synthetic -> ''."""
     name = re.sub(r"\[.*?\]|-\d{8}$", "", (model or "").strip().rsplit("/", 1)[-1])
-    name = re.sub(r"^claude-", "", name)
+    name = re.sub(r"\s+", "-", re.sub(r"^claude-", "", name).strip())
     if not re.fullmatch(r"[A-Za-z0-9._-]+", name):
         return ""
     return name[:1].upper() + name[1:]
 
 
-def signature(tag: str, model: str, interface: str) -> str:
-    return "#" + "/".join(x for x in ("Claude", tag, model_segment(model), interface) if x)
+def signature(tag: str, model: str, interface: str, family: str = "Claude") -> str:
+    return "#" + "/".join(x for x in (family, tag, model_segment(model), interface) if x)
 
 
 def demote_headings(text: str, level: int = 3) -> str:
@@ -1142,10 +1142,11 @@ def render_chat_markdown(parser_name: str, title: str, session_id: str, turns: L
             merged[-1]["model"] = merged[-1].get("model") or item.get("model")
         else:
             merged.append(item)
-    is_claude = agent == "claude"
+    signed = agent in ("claude", "gemini")
+    family = agent.capitalize()
     model = next((t["model"] for t in reversed(merged)
                   if t["role"] == "assistant" and model_segment(t.get("model", ""))), "")
-    author = signature(tag, model, interface) if is_claude else other_signature
+    author = signature(tag, model, interface, family) if signed else other_signature
     stamps = [t["ts"] for t in merged if t["ts"]]
     fmt = "%Y-%m-%d %H:%M:%S +08:00"
 
@@ -1160,8 +1161,8 @@ def render_chat_markdown(parser_name: str, title: str, session_id: str, turns: L
     head += [f"exported_at: {yaml_str(datetime.now(TZ_UTC8).strftime(fmt))}", f"message_count: {len(merged)}"]
     if author:
         head.append(f"author: {yaml_str(author[1:])}")
-    head += ["tags:", f"  - {'Claude' if is_claude else agent.capitalize()}"]
-    if is_claude:
+    head += ["tags:", f"  - {family}"]
+    if signed:
         head.append(f"  - {author[1:]}")
     head += ["---", "", f"# {title}", ""]
     if model_caveat and model:
@@ -1172,13 +1173,13 @@ def render_chat_markdown(parser_name: str, title: str, session_id: str, turns: L
         if turn["role"] == "user":
             users += 1
             head.append(f"## 👤 User {users}")
-            sign = signature(tag, "", interface) if is_claude else ""
+            sign = signature(tag, "", interface, family) if signed else ""
         else:
             replies += 1
             used = turn.get("model") or ""
-            head.append(f"## 🤖 {'Claude' if is_claude else agent.capitalize()} {replies}"
+            head.append(f"## 🤖 {family} {replies}"
                         + (f" ({used})" if model_segment(used) else ""))
-            sign = signature(tag, used, interface) if is_claude else other_signature
+            sign = signature(tag, used, interface, family) if signed else other_signature
         stamp = turn["ts"]
         line = " ".join(x for x in (
             f"<sup>{stamp:%Y%m%d} {stamp.hour}:{stamp:%M} +08:00</sup>" if stamp else "", sign) if x)
@@ -1398,7 +1399,8 @@ class BrowserKit:
 class ClaudeWebTab:
     """A background claude.ai tab that exists only for one export."""
 
-    def __init__(self, kit: BrowserKit, container: str) -> None:
+    def __init__(self, kit: BrowserKit, container: str, base: str = "https://claude.ai/new") -> None:
+        self.base = base
         self.kit = kit
         self.container = container
         self.ids: Optional[Dict[str, str]] = None
@@ -1410,7 +1412,7 @@ class ClaudeWebTab:
         windows = browser.get("windows", [])
         window = next((w for w in windows if not w.get("focused")), windows[0])
         nonce = secrets.token_hex(6)
-        url = "https://claude.ai/new?agyx=" + nonce
+        url = self.base + "?agyx=" + nonce
         if self.container:
             url += "#container-" + urllib.parse.quote(self.container)
         opened = self.kit.call("openTab", browserId=browser_id, windowId=window["id"], url=url)
@@ -1420,12 +1422,14 @@ class ClaudeWebTab:
             for tab in self.kit.browser().get("tabs", []):
                 # A container tab is re-opened by the browser under a new id.
                 reopened = tab["id"] != str(opened["tabId"])
-                if tab["id"] not in before and nonce in tab.get("url", "") and reopened == bool(self.container):
+                # Some sites drop the query; without a container the opened id is enough.
+                mine = nonce in tab.get("url", "") or not reopened
+                if tab["id"] not in before and mine and reopened == bool(self.container):
                     self.ids = {"browserId": browser_id, "windowId": tab["windowId"], "tabId": tab["id"]}
                     return self
         self.ids = {"browserId": browser_id, "windowId": window["id"], "tabId": str(opened["tabId"])}
         self.__exit__()
-        raise RuntimeError("The claude.ai tab did not open in the expected container")
+        raise RuntimeError("The background tab did not open in the expected container")
 
     def __exit__(self, *_exc: Any) -> None:
         if self.ids:
@@ -1470,7 +1474,8 @@ def _claude_time(stamp: str) -> datetime:
 
 
 def pick_claude_chat(rows: List[Dict[str, str]], title: str = "",
-                     now: Optional[datetime] = None) -> Tuple[Optional[Dict[str, str]], str]:
+                     now: Optional[datetime] = None,
+                     stale_min: Optional[float] = CLAUDE_APP_STALE_MIN) -> Tuple[Optional[Dict[str, str]], str]:
     """Return (chat, "") or (None, message asking the user to choose)."""
     def listing(items: List[Dict[str, str]]) -> str:
         return "\n".join(f"- {r['name'] or '(untitled)'}（{_claude_time(r['updated_at']).astimezone(TZ_UTC8):%m-%d %H:%M}）"
@@ -1491,8 +1496,9 @@ def pick_claude_chat(rows: List[Dict[str, str]], title: str = "",
     newest = _claude_time(rows[0]["updated_at"])
     age = ((now or datetime.now(timezone.utc)) - newest).total_seconds() / 60
     close = [r for r in rows if (newest - _claude_time(r["updated_at"])).total_seconds() < CLAUDE_APP_CLOSE_MIN * 60]
-    if age > CLAUDE_APP_STALE_MIN or len(close) > 1:
-        why = "the newest chat is not recent" if age > CLAUDE_APP_STALE_MIN else "several chats were active just now"
+    stale = stale_min is not None and age > stale_min
+    if stale or len(close) > 1:
+        why = "the newest chat is not recent" if stale else "several chats were active just now"
         return None, (f"Not exporting: {why}. Show this list to the user, ask which chat they mean, "
                       "then call again with `title`:\n" + listing(close if len(close) > 1 else rows))
     return rows[0], ""
@@ -1575,6 +1581,82 @@ def run_claude_app_mcp(container: str) -> int:
         sys.stdout.write(json.dumps(reply, ensure_ascii=False) + "\n")
         sys.stdout.flush()
     return 0
+
+
+# --- Gemini web chats, read in a background tab -------------------------------
+
+_GEMINI_RPC_JS = r"""
+ const at = window.wrappedJSObject && window.wrappedJSObject.WIZ_global_data && window.wrappedJSObject.WIZ_global_data.SNlM0e;
+ if (!at) return {error: 'gemini.google.com is not signed in or the page is not ready'};
+ const rpc = async (id, payload) => {
+  const b = new URLSearchParams({'f.req': JSON.stringify([[[id, JSON.stringify(payload), null, 'generic']]]), at});
+  const r = await F(location.origin + '/_/BardChatUi/data/batchexecute?rpcids=' + id + '&rt=c', {method: 'POST',
+    headers: {'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8'}, body: b.toString(), credentials: 'include'});
+  for (const l of (await r.text()).split('\n')) {
+   if (!l.includes('wrb.fr')) continue;
+   try { const p = JSON.parse(l); if (p[0][2]) return JSON.parse(p[0][2]); } catch (e) {}
+  }
+  throw new Error(id + ' returned nothing (HTTP ' + r.status + ')');
+ };
+"""
+
+_GEMINI_LIST_JS = _GEMINI_RPC_JS + r"""
+ const d = await rpc('MaZiqc', [13, null, [0, null, 1]]);
+ return {rows: (d[2] || []).map(r => ({id: r[0], name: r[1] || '', secs: (r[5] || [])[0] || 0}))};
+"""
+
+_GEMINI_FETCH_JS = _GEMINI_RPC_JS + r"""
+ const turns = [], seen = new Set();
+ let cursor = null;
+ for (let page = 0; page < 200; page++) {
+  const d = await rpc('hNvQHb', [ARG.id, 50, cursor, 1, [1], [4], null, 1]);
+  for (const t of d[0] || []) {
+   const cands = (t[3] && t[3][0]) || [];
+   const chosen = cands.find(c => c[0] === t[3][3]) || cands[0];
+   turns.push({secs: (t[4] || [])[0] || 0, user: (t[2] && t[2][0] && t[2][0][0]) || '',
+     reply: (chosen && chosen[1] && chosen[1][0]) || '', model: (t[3] && t[3][21]) || ''});
+  }
+  cursor = d[1];
+  if (!cursor) return {turns: turns.reverse()};
+  if (seen.has(cursor)) break;
+  seen.add(cursor);
+ }
+ return {error: 'the chat history could not be read to the end'};
+"""
+
+
+def render_gemini_web_markdown(chat_id: str, title: str, turns: List[Dict[str, Any]]) -> Tuple[str, str, int]:
+    """Returns (title, markdown, message count). turns are oldest first."""
+    messages: List[Dict[str, Any]] = []
+    for t in turns:
+        ts = t.get("secs", 0) * 1000
+        messages.append({"role": "user", "ts": ts, "text": t.get("user", "")})
+        messages.append({"role": "assistant", "ts": ts, "text": t.get("reply", ""), "model": t.get("model", "")})
+    first = next((m["text"].strip().split("\n")[0][:40] for m in messages if m["role"] == "user" and m["text"].strip()), "")
+    title = clean_title(title) or clean_title(first) or chat_id
+    markdown = render_chat_markdown("agy-export gemini-web", title, chat_id, messages, "", "Chat",
+                                    url="https://gemini.google.com/app/" + chat_id, agent="gemini")
+    return title, markdown, int(re.search(r"^message_count: (\d+)$", markdown, re.M).group(1))
+
+
+def export_gemini_chat(title: str = "", out_root: Optional[Path] = None) -> Dict[str, Any]:
+    """Export the most recently used Gemini web chat (or the one named by title)."""
+    root = out_root or resolve_autoexport_dir()
+    if root is None:
+        raise ValueError("No export folder: set auto_export_dir or archive_dir in the config.")
+    with ClaudeWebTab(BrowserKit(), "", "https://gemini.google.com/app") as tab:
+        rows = [dict(r, updated_at=datetime.fromtimestamp(r["secs"], timezone.utc).isoformat())
+                for r in tab.run(_GEMINI_LIST_JS)["rows"]]
+        chat, question = pick_claude_chat(rows, title, stale_min=None)
+        if chat is None:
+            return {"ok": False, "status": "ask", "error": question}
+        turns = tab.run(_GEMINI_FETCH_JS, {"id": chat["id"]})["turns"]
+    chat_id = re.sub(r"^c_", "", chat["id"])
+    name, markdown, count = render_gemini_web_markdown(chat_id, chat["name"], turns)
+    result = save_autoexport(root, "gemini", chat_id, name, markdown, follow_title=True)
+    result.update(title=name, messages=count, path=str(root / AUTOEXPORT_SOURCES["gemini"] / result["file"]),
+                  chat_updated=f"{_claude_time(chat['updated_at']).astimezone(TZ_UTC8):%Y-%m-%d %H:%M} (UTC+8)")
+    return result
 
 
 # --- Access control: who may talk to the local server ---
@@ -6813,6 +6895,11 @@ def main() -> int:
     p_app = sub.add_parser("claude-app-mcp", help="MCP server (stdio) that exports the current Claude app chat")
     p_app.add_argument("--container", default="", help="Browser container signed in to this app's account")
 
+    p_web = sub.add_parser("web-export", help="Export the latest chat of a web app through a background tab")
+    p_web.add_argument("site", choices=["gemini"])
+    p_web.add_argument("--title", default="", help="Pick the chat by title instead of the most recent one")
+    p_web.add_argument("--dir", help="Output root instead of the configured auto export folder")
+
     p_acc = sub.add_parser("access", help="Show blocked sources and edit the allowlist")
     acc_sub = p_acc.add_subparsers(dest="access_cmd", required=True)
     acc_sub.add_parser("list", help="Show the allowlist and mode")
@@ -6842,7 +6929,7 @@ def main() -> int:
         parser.print_help()
         return 0
 
-    if sys.argv[1] not in ("list", "gui", "serve", "export", "notify-test", "orca", "autoexport-token", "access", "export-current", "claude-app-mcp", "-h", "--help"):
+    if sys.argv[1] not in ("list", "gui", "serve", "export", "notify-test", "orca", "autoexport-token", "access", "export-current", "claude-app-mcp", "web-export", "-h", "--help"):
         if sys.argv[1] == "--gui":
             sys.argv[1] = "gui"
         else:
@@ -6852,6 +6939,21 @@ def main() -> int:
 
     if args.cmd == "claude-app-mcp":
         return run_claude_app_mcp(args.container)
+
+    if args.cmd == "web-export":
+        try:
+            result = export_gemini_chat(args.title, Path(args.dir).expanduser() if args.dir else None)
+        except Exception as err:
+            sys.stderr.write(f"{err}\n")
+            return 1
+        if not result["ok"]:
+            sys.stderr.write(result["error"] + "\n")
+            return 1
+        print(f"{result['status']}: {result['path']}")
+        print(f"title: {result['title']}  last used: {result['chat_updated']}  messages: {result['messages']}")
+        if result.get("renamed_from"):
+            print(f"renamed from: {result['renamed_from']}")
+        return 0
 
     if args.cmd == "gui":
         run_gui(args.port, open_browser=not args.no_open, archive_dir=resolve_archive_dir(args.archive_dir))

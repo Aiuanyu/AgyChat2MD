@@ -84,6 +84,16 @@ class PickChatTest(unittest.TestCase):
         other = agy.render_chat_markdown("p", "t", "id", [{"role": "user", "ts": "", "text": "q"}], "", "Code")
         self.assertNotIn("無法追溯", other)
 
+    def test_gemini_turns_get_per_reply_model_signatures(self):
+        _, md, count = agy.render_gemini_web_markdown("abc", "", [
+            {"secs": 0, "user": "hi", "reply": "yo", "model": "3.1 Pro"},
+            {"secs": 0, "user": "again", "reply": "ok", "model": ""}])
+        self.assertEqual(count, 4)
+        self.assertIn("## 🤖 Gemini 1 (3.1 Pro)", md)
+        self.assertIn("#Gemini/3.1-Pro/Chat", md)
+        self.assertIn("## 🤖 Gemini 2\n#Gemini/Chat\n", md)
+        self.assertIn('title: "hi"', md)
+
 
 if __name__ == "__main__":
     unittest.main()
