@@ -1552,6 +1552,9 @@ def run_claude_app_mcp(container: str) -> int:
     return run_export_mcp(CLAUDE_APP_TOOL, lambda title: export_claude_app_chat(container, title))
 
 
+GEMINI_APP_STALE_MIN = 2  # without a title, only a chat written to moments ago is trusted
+
+
 GEMINI_APP_TOOL = {
     "name": "export_this_chat",
     "description": (
@@ -1559,7 +1562,8 @@ GEMINI_APP_TOOL = {
         "「更新匯出這個對話」「匯出本對話」「把這串存下來」 or \"export this chat\". Call without arguments first. "
         "Then tell the user the exported chat's title and last update time so they can check it is the right "
         "one; the reply being written now is not included. If it returns a list, ask the user; never pick for them."),
-    "inputSchema": CLAUDE_APP_TOOL["inputSchema"],
+    "inputSchema": {"type": "object", "properties": {"title": {
+        "type": "string", "description": "Chat title, URL or id given by the user; omit on the first call."}}},
 }
 
 
@@ -1615,9 +1619,36 @@ _GEMINI_RPC_JS = r"""
  };
 """
 
+# MaZiqc leaves out Task mode threads; only the sidebar shows them, so both are read.
 _GEMINI_LIST_JS = _GEMINI_RPC_JS + r"""
- const d = await rpc('MaZiqc', [13, null, [0, null, 1]]);
- return {rows: (d[2] || []).map(r => ({id: r[0], name: r[1] || '', secs: (r[5] || [])[0] || 0}))};
+ const links = () => [...document.querySelectorAll('a[href*="/app/"]')];
+ for (let i = 0, last = -1; i < 40; i++) {
+  await new Promise(r => setTimeout(r, 750));
+  const n = links().length;
+  if (n && n === last) break;
+  last = n;
+ }
+ const rows = [];
+ for (const pinned of [0, 1]) {
+  const d = await rpc('MaZiqc', [100, null, [pinned, null, 1]]);
+  for (const r of d[2] || []) rows.push({id: r[0], name: r[1] || '', secs: (r[5] || [])[0] || 0});
+ }
+ const known = new Set(rows.map(r => r.id)), extra = [];
+ let sidebar = 0;
+ for (const a of links()) {
+  const m = a.getAttribute('href').match(/\/app\/([0-9a-f]{12,})/);
+  if (!m) continue;
+  sidebar++;
+  const id = 'c_' + m[1];
+  if (!known.has(id)) { known.add(id); extra.push({id, name: a.textContent.trim()}); }
+ }
+ await Promise.all(extra.slice(0, 30).map(async e => {
+  try {
+   const d = await rpc('hNvQHb', [e.id, 1, null, 1, [1], [4], null, 1]);
+   rows.push({id: e.id, name: e.name, secs: (((d[0] || [])[0] || [])[4] || [])[0] || 0});
+  } catch (err) {}
+ }));
+ return {rows, sidebar};
 """
 
 _GEMINI_FETCH_JS = _GEMINI_RPC_JS + r"""
@@ -1647,7 +1678,8 @@ def render_gemini_web_markdown(chat_id: str, title: str, turns: List[Dict[str, A
         ts = t.get("secs", 0) * 1000
         messages.append({"role": "user", "ts": ts, "text": t.get("user", "")})
         # Suggestion chips are Gemini UI, not part of the reply.
-        reply = re.sub(r"\s*<ElicitationsGroup\b.*?</ElicitationsGroup>", "", t.get("reply", ""), flags=re.S)
+        reply = re.sub(r"\s*<ElicitationsGroup\b.*?</ElicitationsGroup>"
+                       r"|\s*https?://googleusercontent\.com/action_card_content/[\w-]+", "", t.get("reply", ""), flags=re.S)
         messages.append({"role": "assistant", "ts": ts, "text": reply, "model": t.get("model", "")})
     first = next((m["text"].strip().split("\n")[0][:40] for m in messages if m["role"] == "user" and m["text"].strip()), "")
     title = clean_title(title) or clean_title(first) or chat_id
@@ -1662,13 +1694,29 @@ def export_gemini_chat(title: str = "", out_root: Optional[Path] = None,
     root = out_root or resolve_autoexport_dir()
     if root is None:
         raise ValueError("No export folder: set auto_export_dir or archive_dir in the config.")
+    wanted = re.search(r"(?:/app/|^\s*(?:c_)?)([0-9a-f]{16})(?![0-9a-f])", title)
     with ClaudeWebTab(BrowserKit(), "", "https://gemini.google.com/app") as tab:
+        listed = tab.run(_GEMINI_LIST_JS)
         rows = [dict(r, updated_at=datetime.fromtimestamp(r["secs"], timezone.utc).isoformat())
-                for r in tab.run(_GEMINI_LIST_JS)["rows"]]
-        chat, question = pick_claude_chat(rows, title, stale_min=stale_min)
-        if chat is None:
-            return {"ok": False, "status": "ask", "error": question}
+                for r in listed["rows"]]
+        if wanted:
+            chat_id = "c_" + wanted.group(1)
+            chat = next((r for r in rows if r["id"] == chat_id),
+                        {"id": chat_id, "name": "", "updated_at": ""})
+        elif not title and stale_min is not None and not listed["sidebar"]:
+            return {"ok": False, "status": "ask", "error": "Not exporting: the chat sidebar did not load, so Task "
+                    "threads cannot be seen. Ask the user for the chat's URL and pass it as `title`."}
+        else:
+            chat, question = pick_claude_chat(rows, title, stale_min=stale_min)
+            if chat is None:
+                return {"ok": False, "status": "ask", "error": question + (
+                    "\nThe chat wanted may be a Task thread or not synced yet; "
+                    "the user can also give its URL (pass it as `title`).")}
         turns = tab.run(_GEMINI_FETCH_JS, {"id": chat["id"]})["turns"]
+    if not turns:
+        return {"ok": False, "status": "ask", "error": "No chat with that id in this account."}
+    if not chat["updated_at"]:
+        chat["updated_at"] = datetime.fromtimestamp(turns[-1]["secs"], timezone.utc).isoformat()
     chat_id = re.sub(r"^c_", "", chat["id"])
     name, markdown, count = render_gemini_web_markdown(chat_id, chat["name"], turns)
     result = save_autoexport(root, "gemini", chat_id, name, markdown, follow_title=True)
@@ -7131,7 +7179,7 @@ def main() -> int:
 
     if args.cmd == "gemini-app-mcp":
         return run_export_mcp(GEMINI_APP_TOOL,
-                              lambda title: export_gemini_chat(title, stale_min=CLAUDE_APP_STALE_MIN))
+                              lambda title: export_gemini_chat(title, stale_min=GEMINI_APP_STALE_MIN))
 
     if args.cmd == "web-export" and args.site == "muse":
         try:
