@@ -920,7 +920,7 @@ AUTOEXPORT_TOKEN_PATH = AUTOEXPORT_CONFIG_DIR / "auto_export_token"
 AUTOEXPORT_SCRIPTS_DIR = AUTOEXPORT_CONFIG_DIR / "userscripts"
 AUTOEXPORT_MAX_BYTES = 20 * 1024 * 1024
 AUTOEXPORT_SOURCES = {"claude": "Claude", "gemini": "Gemini", "muse": "Muse", "duet": "Duet",
-                      "claude-code": "ClaudeCode"}
+                      "claude-code": "ClaudeCode", "orca": "Orca"}
 _AUTOEXPORT_LOCK = threading.Lock()
 
 
@@ -985,6 +985,126 @@ def save_autoexport(root: Path, source: str, item_id: str, title: str, markdown:
         tmp.write_text(markdown, encoding="utf-8")
         os.replace(str(tmp), str(path))
     return {"ok": True, "status": status, "file": path.name}
+
+
+# --- Current conversation: local agents export the chat they are running in ---
+
+_CC_HARNESS_BLOCKS = re.compile(
+    r"<(system-reminder|task-notification|local-command-caveat|local-command-stdout|local-command-stderr|"
+    r"command-message|command-args)>.*?</\1>", re.DOTALL)
+
+
+def find_claude_code_transcript(session_id: str) -> Optional[Path]:
+    """Locate <session_id>.jsonl in any Claude Code config directory; newest wins."""
+    if not re.fullmatch(r"[0-9A-Za-z-]{8,}", session_id):
+        return None
+    homes = sorted(Path.home().glob(".claude*"))
+    custom = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
+    if custom:
+        homes.append(Path(custom).expanduser())
+    found = [p for home in homes for p in home.glob(f"projects/*/{session_id}.jsonl")]
+    return max(found, key=lambda p: p.stat().st_mtime) if found else None
+
+
+def _cc_text(content: Any) -> str:
+    """Typed text only: tool calls, tool results, thinking and harness blocks are dropped."""
+    if isinstance(content, str):
+        text = content
+    elif isinstance(content, list):
+        text = "\n\n".join(str(b.get("text") or "") for b in content
+                           if isinstance(b, dict) and b.get("type") == "text")
+    else:
+        return ""
+    text = _CC_HARNESS_BLOCKS.sub("", text)
+    text = re.sub(r"<command-name>(.*?)</command-name>", r"\1", text, flags=re.DOTALL)
+    return text.strip()
+
+
+def render_claude_code_markdown(path: Path) -> Tuple[str, str]:
+    """Render a local Claude Code transcript. Returns (title, markdown)."""
+    titles: Dict[str, str] = {}
+    turns: List[Tuple[str, str, str]] = []  # role, timestamp, text
+    seen: set = set()
+    with path.open(encoding="utf-8", errors="replace") as handle:
+        for line in handle:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            kind = row.get("type")
+            if kind in ("custom-title", "ai-title"):
+                titles[kind] = str(row.get("customTitle") or row.get("aiTitle") or "")
+                continue
+            if row.get("isSidechain") or row.get("isMeta") or row.get("isCompactSummary") \
+                    or row.get("isVisibleInTranscriptOnly"):
+                continue
+            if kind in ("user", "assistant"):
+                role, text = kind, _cc_text((row.get("message") or {}).get("content"))
+            elif kind == "attachment" and (row.get("attachment") or {}).get("type") == "queued_command" \
+                    and row["attachment"].get("commandMode") == "prompt":
+                # A message sent while the assistant was still working.
+                role, text = "user", _cc_text(row["attachment"].get("prompt"))
+            else:
+                continue
+            uid = row.get("uuid")
+            if not text or (uid and uid in seen):
+                continue
+            seen.add(uid)
+            turns.append((role, str(row.get("timestamp") or ""), text))
+
+    if not turns:
+        raise ValueError("No user or assistant text in this Claude Code transcript.")
+    first_user = next((t for r, _, t in turns if r == "user"), "")
+    title = clean_title(titles.get("custom-title") or titles.get("ai-title") or first_user[:60]) or path.stem[:8]
+    lines = [
+        "---",
+        f"title: {yaml_str(title)}",
+        f"session_id: {yaml_str(path.stem)}",
+        'source: "claude-code-local"',
+        f"message_count: {len(turns)}",
+        f"exported_at: {yaml_str(datetime.now(TZ_UTC8).strftime('%Y-%m-%d %H:%M:%S +08:00'))}",
+        "---",
+        "",
+        f"# {title}",
+        "",
+    ]
+    user_idx, last_role = 0, ""
+    for role, ts, text in turns:
+        if role == "user":
+            user_idx += 1
+            lines.append(f"## 👤 User {user_idx}")
+        elif last_role != "assistant":
+            lines.append(f"## 🤖 Claude {max(user_idx, 1)}")
+        if role == "user" or last_role != "assistant":
+            stamp = format_sup_utc8(ts)
+            if stamp:
+                lines.append(f"<sup>{stamp}</sup>")
+            lines.append("")
+        lines.extend([text, ""])
+        last_role = role
+    return title, "\n".join(lines).rstrip() + "\n"
+
+
+def export_current_conversation(out_root: Optional[Path] = None) -> Dict[str, Any]:
+    """Export the conversation this process runs in, one file per conversation."""
+    root = out_root or resolve_autoexport_dir()
+    if root is None:
+        raise ValueError("No export folder: set auto_export_dir or archive_dir in the config.")
+    orca_id = os.environ.get("ORCA_AGENT_SESSION_ID", "").strip()
+    cc_id = os.environ.get("CLAUDE_CODE_SESSION_ID", "").strip()
+    # An Orca chat also has a provider session underneath; Orca's own record is the full one.
+    if orca_id and any(it["id"] == orca_id for it in discover_orca_items()):
+        title, markdown = render_orca_markdown("chat", orca_id, convert_wikilinks=False)
+        source, item_id = "orca", orca_id
+    else:
+        path = find_claude_code_transcript(cc_id) if cc_id else None
+        if path is None:
+            raise ValueError("Cannot identify this conversation: no Orca record and no Claude Code transcript.")
+        title, markdown = render_claude_code_markdown(path)
+        source, item_id = "claude-code", cc_id
+    result = save_autoexport(root, source, item_id, title, markdown)
+    result["path"] = str(root / AUTOEXPORT_SOURCES[source] / result["file"])
+    return result
 
 
 # --- Access control: who may talk to the local server ---
@@ -6217,6 +6337,9 @@ def main() -> int:
     p_oe.add_argument("--vault-dir", help="Obsidian vault root for [[wikilinks]]")
     p_oe.add_argument("--no-wikilinks", action="store_true")
 
+    p_cur = sub.add_parser("export-current", help="Export the Orca or Claude Code conversation running this command")
+    p_cur.add_argument("--dir", help="Output root instead of the configured auto export folder")
+
     p_acc = sub.add_parser("access", help="Show blocked sources and edit the allowlist")
     acc_sub = p_acc.add_subparsers(dest="access_cmd", required=True)
     acc_sub.add_parser("list", help="Show the allowlist and mode")
@@ -6246,7 +6369,7 @@ def main() -> int:
         parser.print_help()
         return 0
 
-    if sys.argv[1] not in ("list", "gui", "serve", "export", "notify-test", "orca", "autoexport-token", "access", "-h", "--help"):
+    if sys.argv[1] not in ("list", "gui", "serve", "export", "notify-test", "orca", "autoexport-token", "access", "export-current", "-h", "--help"):
         if sys.argv[1] == "--gui":
             sys.argv[1] = "gui"
         else:
@@ -6322,6 +6445,15 @@ def main() -> int:
 
     if args.cmd == "access":
         return run_access_command(args)
+
+    if args.cmd == "export-current":
+        try:
+            result = export_current_conversation(Path(args.dir).expanduser() if args.dir else None)
+        except (ValueError, OSError) as exc:
+            sys.stderr.write(f"{exc}\n")
+            return 1
+        print(f"{result['status']}: {result['path']}")
+        return 0 if result["ok"] else 1
 
     if args.cmd == "autoexport-token":
         autoexport_token()
