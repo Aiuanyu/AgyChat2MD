@@ -919,7 +919,8 @@ AUTOEXPORT_CONFIG_DIR = Path.home() / ".config" / "agy-export"
 AUTOEXPORT_TOKEN_PATH = AUTOEXPORT_CONFIG_DIR / "auto_export_token"
 AUTOEXPORT_SCRIPTS_DIR = AUTOEXPORT_CONFIG_DIR / "userscripts"
 AUTOEXPORT_MAX_BYTES = 20 * 1024 * 1024
-AUTOEXPORT_SOURCES = {"claude": "Claude", "gemini": "Gemini", "muse": "Muse", "duet": "Duet"}
+AUTOEXPORT_SOURCES = {"claude": "Claude", "gemini": "Gemini", "muse": "Muse", "duet": "Duet",
+                      "claude-code": "ClaudeCode"}
 _AUTOEXPORT_LOCK = threading.Lock()
 
 
