@@ -1129,7 +1129,7 @@ def parse_stamp(value: Any) -> Optional[datetime]:
 
 def render_chat_markdown(parser_name: str, title: str, session_id: str, turns: List[Dict[str, Any]],
                          tag: str, interface: str, url: str = "", agent: str = "claude",
-                         other_signature: str = "") -> str:
+                         other_signature: str = "", model_caveat: str = "") -> str:
     """turns: {role: user|assistant, ts, text, model?, attachments?}. Consecutive replies merge."""
     merged: List[Dict[str, Any]] = []
     for turn in turns:
@@ -1164,6 +1164,8 @@ def render_chat_markdown(parser_name: str, title: str, session_id: str, turns: L
     if is_claude:
         head.append(f"  - {author[1:]}")
     head += ["---", "", f"# {title}", ""]
+    if model_caveat and model:
+        head += [f"> {model_caveat}", ""]
 
     users = replies = 0
     for turn in merged:
@@ -1504,7 +1506,9 @@ def render_claude_app_markdown(chat_id: str, title: str, messages: List[Dict[str
         title = next((m["text"].strip().split("\n")[0][:40] for m in turns if m["role"] == "user" and m.get("text")), "")
     title = clean_title(title) or chat_id
     markdown = render_chat_markdown("agy-export claude-app", title, chat_id, turns, tag, "Chat",
-                                    url="https://claude.ai/chat/" + chat_id)
+                                    url="https://claude.ai/chat/" + chat_id,
+                                    # claude.ai reports only the chat's current model.
+                                    model_caveat="若中途曾換模型則無法追溯")
     return title, markdown, int(re.search(r"^message_count: (\d+)$", markdown, re.M).group(1))
 
 

@@ -76,6 +76,14 @@ class PickChatTest(unittest.TestCase):
         self.assertIn("#Claude/Sonnet-5-6/Code", md)
         self.assertIn("#Claude/Opus-5-6/Code", md)
 
+    def test_app_export_states_the_model_caveat_once(self):
+        _, md, _ = agy.render_claude_app_markdown("id", "t", [
+            {"role": "user", "ts": "", "text": "q"},
+            {"role": "assistant", "ts": "", "text": "a", "model": "claude-opus-5-6"}])
+        self.assertEqual(md.count("若中途曾換模型則無法追溯"), 1)
+        other = agy.render_chat_markdown("p", "t", "id", [{"role": "user", "ts": "", "text": "q"}], "", "Code")
+        self.assertNotIn("無法追溯", other)
+
 
 if __name__ == "__main__":
     unittest.main()
