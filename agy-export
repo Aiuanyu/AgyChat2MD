@@ -1439,7 +1439,7 @@ class ClaudeWebTab:
                 sys.stderr.write(f"could not close the tab: {err}\n")
             self.ids = None
 
-    def run(self, body: str, arg: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+    def run(self, body: str, arg: Optional[Dict[str, str]] = None, timeout: int = 60) -> Dict[str, Any]:
         slot = "window.__agy_" + secrets.token_hex(4)
         start = (
             "const F=typeof content!=='undefined'&&content.fetch?content.fetch:fetch;"
@@ -1449,7 +1449,7 @@ class ClaudeWebTab:
             f"(async()=>{{{body}}})().then(v=>{{{slot}=JSON.stringify(v)}},"
             f"e=>{{{slot}=JSON.stringify({{error:String(e)}})}});return true;"
         )
-        deadline = time.monotonic() + 60
+        deadline = time.monotonic() + timeout
         started = False
         while time.monotonic() < deadline:
             try:
@@ -1464,9 +1464,9 @@ class ClaudeWebTab:
             if raw:
                 data = json.loads(raw)
                 if data.get("error"):
-                    raise RuntimeError(f"claude.ai: {data['error']}")
+                    raise RuntimeError(f"{self.base}: {data['error']}")
                 return data
-        raise RuntimeError("claude.ai did not answer within 60 seconds")
+        raise RuntimeError(f"{self.base} did not answer within {timeout} seconds")
 
 
 def _claude_time(stamp: str) -> datetime:
@@ -1674,6 +1674,171 @@ def export_gemini_chat(title: str = "", out_root: Optional[Path] = None,
     result = save_autoexport(root, "gemini", chat_id, name, markdown, follow_title=True)
     result.update(title=name, messages=count, path=str(root / AUTOEXPORT_SOURCES["gemini"] / result["file"]),
                   chat_updated=f"{_claude_time(chat['updated_at']).astimezone(TZ_UTC8):%Y-%m-%d %H:%M} (UTC+8)")
+    return result
+
+
+# --- Muse: newest messages from the page cache (A), full scroll capture when that leaves a gap (B) ---
+
+MUSE_PRIMARY_ID = "primary"  # same source id the Muse autosave userscript uses for the home thread
+
+_MUSE_CACHE_JS = r"""
+ const req = r => new Promise((ok, no) => { r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); });
+ const started = Date.now();
+ for (;;) {
+  await new Promise(r => setTimeout(r, 2000));
+  const db = await req(indexedDB.open('hatch-chat-cache'));
+  if (!db.objectStoreNames.contains('main-transcripts')) { db.close(); if (Date.now() - started < 30000) continue; return {error: 'no Muse chat cache (signed out?)'}; }
+  const all = await req(db.transaction('main-transcripts').objectStore('main-transcripts').getAll());
+  db.close();
+  if (all.length > 1) return {error: 'more than one account in the Muse cache'};
+  const v = all[0];
+  // Only trust a cache the page rewrote after this tab opened.
+  if (!v || v.cachedAtMs < started - 15000) { if (Date.now() - started < 45000) continue; return {error: 'the Muse cache was not refreshed'}; }
+  const some = x => Array.isArray(x) ? x.length > 0 : !!x;
+  return {more: !!v.hasMore, messages: v.messageIds.map(i => v.messagesById[i]).filter(Boolean).map(m => ({
+   role: m.role, content: typeof m.content === 'string' ? m.content : '', createdAt: m.createdAt,
+   elided: some(m.contentElision) || !!m.isTextStreaming, extra: some(m.images) || some(m.files) || some(m.widgets)}))};
+ }
+"""
+
+
+def _muse_key(text: str) -> str:
+    text = re.sub(r"\]\([^)]*\)|<sup>.*?</sup>|https?://\S+", "", text)
+    return "".join(c for c in text if c.isalnum()).casefold()[:40]
+
+
+def _muse_minute(stamp: str) -> str:
+    local = _claude_time(stamp).astimezone(TZ_UTC8)
+    return f"{local:%Y%m%d} {local.hour}:{local:%M}"
+
+
+def muse_overlap(old: str, messages: List[Dict[str, Any]]) -> int:
+    """Index of the newest cached message already present in the saved file, or -1."""
+    seen = []
+    for part in re.split(r"(?m)^(?=## (?:👤|🤖) )", old)[1:]:
+        head, _, body = part.partition("\n")
+        stamp = re.match(r"<sup>(\d{8} \d{1,2}:\d\d) \+08:00</sup>\n", body)
+        body = re.split(r"(?m)^### ", body)[0]
+        seen.append(("user" if "👤" in head else "assistant", _muse_key(body), stamp.group(1) if stamp else ""))
+    for i in range(len(messages) - 1, -1, -1):
+        m = messages[i]
+        key, minute = _muse_key(m["content"]), _muse_minute(m["createdAt"])
+        for role, old_key, old_minute in seen:
+            # Short replies repeat, so they also need the same minute.
+            if role == m["role"] and key and key == old_key and (len(key) >= 16 or minute == old_minute):
+                return i
+    return -1
+
+
+def muse_sections(messages: List[Dict[str, Any]], turn: int = 0) -> str:
+    out = []
+    for m in messages:
+        user = m["role"] == "user"
+        if user or turn == 0:
+            turn += 1
+        text = re.sub(r"(?m)^(#{1,4}) ", r"##\1 ", m["content"].strip())
+        if m.get("extra"):
+            text = (text + "\n\n> ⚠️ 此則含附件或卡片，背景快取版未匯出。").strip()
+        if m.get("elided"):
+            text = (text + "\n\n> ⚠️ 此則在快取中不完整。").strip()
+        out.append(f"## {'👤 User' if user else '🤖 Muse'} {turn}\n<sup>{_muse_minute(m['createdAt'])} +08:00</sup>\n\n"
+                   f"{text or '（空白訊息）'}\n")
+    return "\n".join(out)
+
+
+def muse_merge(old: str, cache: Dict[str, Any], exported_at: str) -> Tuple[str, str, int]:
+    """Returns (markdown, "A" or "gap", messages added). old is "" when nothing was saved yet."""
+    messages = cache["messages"]
+    at = muse_overlap(old, messages) if old else -1
+    if old and (at >= 0 or not cache["more"]):
+        new, mode = messages[at + 1:], "A"
+    else:
+        new, mode = messages, "gap" if cache["more"] else "A"
+    if not old:
+        old = ('---\nparser: "agy-export muse-cache"\ntitle: "聊天室"\nurl: "https://muse.ai/"\n'
+               f'exported_at: "{exported_at}"\nmessage_count: 0\ntags:\n  - Muse\n---\n\n# 聊天室\n')
+    elif not new:
+        return old, mode, 0
+    numbers = re.findall(r"(?m)^## (?:👤 User|🤖 Muse) (\d+)$", old)
+    body = muse_sections(new, int(numbers[-1]) if numbers else 0)
+    if mode == "gap":
+        body = (f"> ⚠️ 匯出有缺口：{_muse_minute(new[0]['createdAt'])} 之前的訊息尚未擷取，"
+                "需以 `web-export muse --wait-visible` 補抓。\n\n" + body)
+    text = old.rstrip() + "\n\n" + body
+    text = re.sub(r"(?m)^message_count: \d+$",
+                  f"message_count: {len(re.findall(r'(?m)^## (?:👤 User|🤖 Muse) ', text))}", text, count=1)
+    text = re.sub(r'(?m)^exported_at: ".*"$', f'exported_at: "{exported_at}"', text, count=1)
+    text = re.sub(r'(?m)^updated_at: ".*"$',
+                  f'updated_at: "{_claude_time(new[-1]["createdAt"]).astimezone(TZ_UTC8):%Y-%m-%d %H:%M:%S} +08:00"',
+                  text, count=1)
+    return text, mode, len(new)
+
+
+def muse_capture_js(userscript: str, wait_visible: bool = False) -> str:
+    """Reuse the userscript's own scroll capture, without its button and autosave parts."""
+    code = userscript[userscript.index("(function"):userscript.index("let isExporting")]
+    seen = " || document.visibilityState !== 'visible'" if wait_visible else ""
+    return code[code.index("{") + 1:] + (
+        "\n while (!document.querySelector('[role=\"log\"] [data-message-item=\"true\"]')" + seen + ") await sleep(1000);"
+        "\n const items = await collectThreadItems({});"
+        "\n return {title: getTitle(), markdown: buildMarkdown(getTitle(), items), incomplete: countIncomplete(items)};")
+
+
+def _muse_count(markdown: str) -> int:
+    return len(re.findall(r"(?m)^## (?:👤 User|🤖 Muse) ", markdown))
+
+
+def muse_full_capture(wait_visible: bool, wait_minutes: int) -> Dict[str, Any]:
+    scripts = sorted(AUTOEXPORT_SCRIPTS_DIR.glob("muse-*.user.js"), key=lambda p: p.stat().st_mtime)
+    if not scripts:
+        raise ValueError("No built Muse userscript; see `GET /autoexport/<name>.user.js`.")
+    js = muse_capture_js(scripts[-1].read_text(encoding="utf-8"), wait_visible)
+    with ClaudeWebTab(BrowserKit(), "", "https://muse.ai/") as tab:
+        if wait_visible:
+            sys.stderr.write("Switch to the new muse.ai tab and leave it in view until this command ends.\n")
+            sys.stderr.flush()
+        data = tab.run(js, timeout=wait_minutes * 60)
+    data["markdown"] = re.sub(r"\?agyx=[0-9a-f]+", "", data["markdown"])
+    return data
+
+
+def export_muse_chat(out_root: Optional[Path] = None, full_scroll: bool = False,
+                     wait_visible: bool = False, wait_minutes: int = 10) -> Dict[str, Any]:
+    """A (append from cache) when the saved file overlaps the cache, otherwise B (full capture)."""
+    root = out_root or resolve_autoexport_dir()
+    if root is None:
+        raise ValueError("No export folder: set auto_export_dir or archive_dir in the config.")
+    code = hashlib.sha256(f"muse:{MUSE_PRIMARY_ID}".encode()).hexdigest()[:8]
+    saved = sorted((root / AUTOEXPORT_SOURCES["muse"]).glob(f"*__{code}.md"))
+    old = saved[0].read_text(encoding="utf-8") if saved else ""
+    problem = ""
+    try:
+        with ClaudeWebTab(BrowserKit(), "", "https://muse.ai/") as tab:
+            cache = tab.run(_MUSE_CACHE_JS)
+        markdown, mode, added = muse_merge(old, cache, f"{datetime.now(TZ_UTC8):%Y-%m-%d %H:%M:%S} +08:00")
+    except RuntimeError as err:  # no usable cache: only a full capture can tell what is new
+        markdown, mode, added = old, "gap", 0
+        problem = str(err)
+    if full_scroll or wait_visible or mode == "gap":
+        try:
+            data = muse_full_capture(wait_visible, wait_minutes)
+            if data["incomplete"]:
+                problem = f"full capture left {data['incomplete']} messages incomplete"
+            elif _muse_count(data["markdown"]) < _muse_count(old):
+                problem = "full capture returned fewer messages than the saved file"
+            else:
+                markdown, mode, added = data["markdown"], "B", max(0, _muse_count(data["markdown"]) - _muse_count(old))
+                problem = ""
+        except Exception as err:
+            problem = f"full capture failed: {err}"
+    if not markdown:
+        raise RuntimeError(problem + "; rerun with --wait-visible and keep the tab in view")
+    result = save_autoexport(root, "muse", MUSE_PRIMARY_ID, "聊天室", markdown)
+    result.update(mode=mode, added=added)
+    if problem:
+        result["problem"] = problem + "; rerun with --wait-visible and keep the tab in view"
+    if result.get("file"):
+        result["path"] = str(root / AUTOEXPORT_SOURCES["muse"] / result["file"])
     return result
 
 
@@ -6916,7 +7081,11 @@ def main() -> int:
     sub.add_parser("gemini-app-mcp", help="MCP server (stdio) that exports the current Gemini app chat")
 
     p_web = sub.add_parser("web-export", help="Export the latest chat of a web app through a background tab")
-    p_web.add_argument("site", choices=["gemini"])
+    p_web.add_argument("site", choices=["gemini", "muse"])
+    p_web.add_argument("--full-scroll", action="store_true",
+                       help="muse: recapture the whole thread instead of appending from the cache")
+    p_web.add_argument("--wait-visible", action="store_true",
+                       help="muse: full recapture that waits until you bring the new tab into view")
     p_web.add_argument("--title", default="", help="Pick the chat by title instead of the most recent one")
     p_web.add_argument("--dir", help="Output root instead of the configured auto export folder")
 
@@ -6963,6 +7132,15 @@ def main() -> int:
     if args.cmd == "gemini-app-mcp":
         return run_export_mcp(GEMINI_APP_TOOL,
                               lambda title: export_gemini_chat(title, stale_min=CLAUDE_APP_STALE_MIN))
+
+    if args.cmd == "web-export" and args.site == "muse":
+        try:
+            result = export_muse_chat(Path(args.dir).expanduser() if args.dir else None, args.full_scroll, args.wait_visible)
+        except Exception as err:
+            sys.stderr.write(f"{err}\n")
+            return 1
+        print(json.dumps(result, ensure_ascii=False))
+        return 0 if result["ok"] and result["mode"] != "gap" and not result.get("problem") else 2
 
     if args.cmd == "web-export":
         try:
