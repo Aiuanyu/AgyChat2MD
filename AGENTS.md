@@ -67,3 +67,5 @@ Every request passes `check_access` (`Handler.parse_request`) before routing. Re
 - The account is chosen by `--container` in each app's config (empty = default container), never by the model.
 - It asks instead of guessing when the newest chat is stale or two chats were active within minutes. Tool results must not include chat content.
 - Current-conversation exports (`export-current`, `claude-app-mcp`) share `render_chat_markdown()`, which follows the GeminiChat2MD exporter format plus a signature hashtag per section. The account segment comes only from `"account_tags"` in the local config (`{"<config dir>": "<tag>", "container:<name>": "<tag>"}`); never infer it.
+- Those exports keep the file name matching the current conversation title (same short code, one file; a hand-renamed file is renamed back). Browser autosave posts keep the first name.
+- Model names: Claude Code and Orca read the model of each reply from the transcript; claude.ai only reports the conversation's current model, so app exports cannot show mid-chat switches. Never fill in a model that was not reported.

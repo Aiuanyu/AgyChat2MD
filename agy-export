@@ -958,8 +958,16 @@ def _without_export_stamp(text: str) -> List[str]:
     return [line for line in text.splitlines() if not line.startswith("exported_at:")]
 
 
-def save_autoexport(root: Path, source: str, item_id: str, title: str, markdown: str) -> Dict[str, Any]:
-    """Keep exactly one file per conversation: <title>__<hash of source+id>.md."""
+def _autoexport_name(title: str, code: str) -> str:
+    stem = re.sub(r"[\[\]#^]+", " ", safe_filename(title)[:-3]).strip(" .") or "conversation"
+    return f"{stem}__{code}.md"
+
+
+def save_autoexport(root: Path, source: str, item_id: str, title: str, markdown: str,
+                    follow_title: bool = False) -> Dict[str, Any]:
+    """Keep exactly one file per conversation: <title>__<hash of source+id>.md.
+
+    With follow_title the file is renamed to match the conversation's current title."""
     out_dir = root / AUTOEXPORT_SOURCES[source]
     code = hashlib.sha256(f"{source}:{item_id}".encode("utf-8")).hexdigest()[:8]
     with _AUTOEXPORT_LOCK:
@@ -968,24 +976,37 @@ def save_autoexport(root: Path, source: str, item_id: str, title: str, markdown:
         if existing:
             path = existing[0]
         else:
-            stem = re.sub(r"[\[\]#^]+", " ", safe_filename(title)[:-3]).strip(" .") or "conversation"
-            path = out_dir / f"{stem}__{code}.md"
+            path = out_dir / _autoexport_name(title, code)
         if path.parent != out_dir or path.is_symlink():
             raise ValueError("Refusing to write outside the auto export folder")
         status = "created"
+        renamed_from = ""
         if path.is_file():
             old = path.read_text(encoding="utf-8")
-            if _without_export_stamp(old) == _without_export_stamp(markdown):
-                return {"ok": True, "status": "unchanged", "file": path.name}
+            same = _without_export_stamp(old) == _without_export_stamp(markdown)
             # A half-loaded page must not replace a full export.
-            if len(markdown) < len(old) * 0.6:
+            if not same and len(markdown) < len(old) * 0.6:
                 return {"ok": False, "status": "shrunk", "file": path.name,
                         "error": "New capture is much shorter than the saved file; kept the old one"}
-            status = "updated"
+            status = "unchanged" if same else "updated"
+            if follow_title:
+                wanted = out_dir / _autoexport_name(title, code)
+                # samefile: a case-only change on a case-insensitive disk.
+                if wanted.name != path.name and (not wanted.exists() or os.path.samefile(wanted, path)):
+                    os.replace(str(path), str(wanted))
+                    renamed_from, path = path.name, wanted
+            if same:
+                result = {"ok": True, "status": status, "file": path.name}
+                if renamed_from:
+                    result["renamed_from"] = renamed_from
+                return result
         tmp = path.with_name(path.name + ".tmp")
         tmp.write_text(markdown, encoding="utf-8")
         os.replace(str(tmp), str(path))
-    return {"ok": True, "status": status, "file": path.name}
+    result = {"ok": True, "status": status, "file": path.name}
+    if renamed_from:
+        result["renamed_from"] = renamed_from
+    return result
 
 
 # --- Current conversation: local agents export the chat they are running in ---
@@ -1115,7 +1136,8 @@ def render_chat_markdown(parser_name: str, title: str, session_id: str, turns: L
         item = dict(turn, ts=parse_stamp(turn.get("ts")), text=(turn.get("text") or "").strip())
         if not item["text"] and not item.get("attachments"):
             continue
-        if merged and item["role"] == "assistant" and merged[-1]["role"] == "assistant":
+        if merged and item["role"] == "assistant" and merged[-1]["role"] == "assistant" \
+                and len({model_segment(m) for m in (merged[-1].get("model", ""), item.get("model", ""))} - {""}) < 2:
             merged[-1]["text"] += "\n\n" + item["text"]
             merged[-1]["model"] = merged[-1].get("model") or item.get("model")
         else:
@@ -1208,6 +1230,25 @@ def render_claude_code_markdown(path: Path, tag: str = "") -> Tuple[str, str]:
     return title, render_chat_markdown("agy-export claude-code", title, path.stem, turns, tag, "Code")
 
 
+def claude_reply_models(native_ids: List[str]) -> Dict[str, str]:
+    """Claude API message id -> model, read from local transcripts."""
+    models: Dict[str, str] = {}
+    for native in native_ids:
+        path = find_claude_code_transcript(native)
+        if path is None:
+            continue
+        with path.open(encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                message = row.get("message") if row.get("type") == "assistant" else None
+                if message and message.get("id") and message.get("model"):
+                    models[str(message["id"])] = str(message["model"])
+    return models
+
+
 def render_orca_current(session_id: str, title: str) -> str:
     with _orca_open_ro(ORCA_SESSION_DB) as con:
         rec = json.loads(con.execute("SELECT record_json FROM agent_session_records WHERE session_id = ?",
@@ -1216,6 +1257,8 @@ def render_orca_current(session_id: str, title: str) -> str:
                            "AND hidden = 0 AND kind = 'message' ORDER BY sequence", (session_id,)).fetchall()
     agent = str(rec.get("provider") or "claude").strip().lower()
     model = str((rec.get("options") or {}).get("model") or "").strip()
+    natives = [str((link.get("handle") or {}).get("sessionId") or "") for link in rec.get("providerHandleChain") or []]
+    reply_models = claude_reply_models(sorted(set(filter(None, natives)))) if agent == "claude" else {}
     turns: List[Dict[str, Any]] = []
     for role, payload in rows:
         if role not in ("user", "assistant") or not payload:
@@ -1223,8 +1266,9 @@ def render_orca_current(session_id: str, title: str) -> str:
         data = json.loads(payload)
         text = "\n".join(str(b.get("text") or "") for b in (data.get("body") or {}).get("blocks") or []
                          if isinstance(b, dict) and b.get("type") == "text")
+        found = re.search(r"msg_[0-9A-Za-z]+", str(data.get("itemId") or ""))
         turns.append({"role": role, "ts": data.get("observedAt"), "text": text,
-                      "model": model if role == "assistant" else ""})
+                      "model": reply_models.get(found.group(0), "") if found and role == "assistant" else ""})
     account = rec.get("launchedAccount") or rec
     home = (account.get("accountHome") or {}).get("path") or ""
     return render_chat_markdown("agy-export orca", title, session_id, turns,
@@ -1251,7 +1295,7 @@ def export_current_conversation(out_root: Optional[Path] = None) -> Dict[str, An
             raise ValueError("Cannot identify this conversation: no Orca record and no Claude Code transcript.")
         title, markdown = render_claude_code_markdown(path, account_tag_for_claude_code(cc_id))
         source, item_id = "claude-code", cc_id
-    result = save_autoexport(root, source, item_id, title, markdown)
+    result = save_autoexport(root, source, item_id, title, markdown, follow_title=True)
     result["path"] = str(root / AUTOEXPORT_SOURCES[source] / result["file"])
     return result
 
@@ -1475,7 +1519,7 @@ def export_claude_app_chat(container: str, title: str = "", out_root: Optional[P
         messages = tab.run(_CLAUDE_FETCH_JS, {"org": chat["org"], "uuid": chat["uuid"]})["messages"]
     name, markdown, count = render_claude_app_markdown(chat["uuid"], chat["name"], messages,
                                                      account_tags().get("container:" + container, ""))
-    result = save_autoexport(root, "claude", chat["uuid"], name, markdown)
+    result = save_autoexport(root, "claude", chat["uuid"], name, markdown, follow_title=True)
     result.update(title=name, messages=count, path=str(root / AUTOEXPORT_SOURCES["claude"] / result["file"]),
                   chat_updated=f"{_claude_time(chat['updated_at']).astimezone(TZ_UTC8):%Y-%m-%d %H:%M} (UTC+8)")
     return result
@@ -6881,6 +6925,8 @@ def main() -> int:
             sys.stderr.write(f"{exc}\n")
             return 1
         print(f"{result['status']}: {result['path']}")
+        if result.get("renamed_from"):
+            print(f"renamed from: {result['renamed_from']}")
         return 0 if result["ok"] else 1
 
     if args.cmd == "autoexport-token":

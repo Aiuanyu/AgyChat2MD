@@ -56,6 +56,26 @@ class PickChatTest(unittest.TestCase):
         self.assertIn("## 🤖 Claude 2\n#Claude/Work/Code\n", md)
         self.assertIn("## 👤 User 2\n#Claude/Work/Code\n", md)
 
+    def test_file_name_follows_title_and_keeps_one_file(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            def save(title, body, follow=True):
+                md = f'---\ntitle: "{title}"\n---\n{body}\n'
+                return agy.save_autoexport(root, "claude", "x", title, md, follow_title=follow)
+            first = save("Old name", "a")
+            self.assertEqual(save("New name", "ab")["renamed_from"], first["file"])
+            self.assertEqual(save("new name", "abc")["file"].split("__")[0], "new name")
+            self.assertNotIn("renamed_from", save("Other", "abcd", follow=False))
+            self.assertEqual(len(list((root / "Claude").iterdir())), 1)
+
+    def test_replies_from_different_models_stay_apart(self):
+        md = agy.render_chat_markdown("p", "t", "id", [
+            {"role": "assistant", "ts": "", "text": "a", "model": "claude-sonnet-5-6"},
+            {"role": "assistant", "ts": "", "text": "b", "model": "claude-opus-5-6"}], "", "Code")
+        self.assertIn("#Claude/Sonnet-5-6/Code", md)
+        self.assertIn("#Claude/Opus-5-6/Code", md)
+
 
 if __name__ == "__main__":
     unittest.main()
