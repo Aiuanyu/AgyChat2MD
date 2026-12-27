@@ -43,7 +43,18 @@ class PickChatTest(unittest.TestCase):
             {"role": "assistant", "ts": "", "text": ""},
         ])
         self.assertEqual((title, count), ("hello", 1))
-        self.assertIn("## User (2026-01-01 08:00)", md)
+        self.assertIn("## 👤 User 1\n<sup>20260101 8:00 +08:00</sup> #Claude/Chat\n", md)
+
+    def test_account_segment_and_missing_model(self):
+        turns = [{"role": "user", "ts": "", "text": "q"},
+                 {"role": "assistant", "ts": "", "text": "# A", "model": "claude-sonnet-5-6"},
+                 {"role": "user", "ts": "", "text": "q2"},
+                 {"role": "assistant", "ts": "", "text": "b", "model": "<synthetic>"}]
+        md = agy.render_chat_markdown("p", "t", "id", turns, "Work", "Code")
+        self.assertIn('author: "Claude/Work/Sonnet-5-6/Code"', md)
+        self.assertIn("## 🤖 Claude 1 (claude-sonnet-5-6)\n#Claude/Work/Sonnet-5-6/Code\n\n### A", md)
+        self.assertIn("## 🤖 Claude 2\n#Claude/Work/Code\n", md)
+        self.assertIn("## 👤 User 2\n#Claude/Work/Code\n", md)
 
 
 if __name__ == "__main__":

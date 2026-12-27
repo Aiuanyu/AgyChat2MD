@@ -1021,10 +1021,157 @@ def _cc_text(content: Any) -> str:
     return text.strip()
 
 
-def render_claude_code_markdown(path: Path) -> Tuple[str, str]:
+# --- Shared format for current-conversation exports -------------------------
+#
+# Mirrors the GeminiChat2MD browser exporters (frontmatter fields, "## 👤 User N"
+# headings, <sup> timestamps) and adds a signature hashtag per section. The
+# account segment comes from local config only:
+#   "account_tags": {"~/.claude-work": "Work", "container:Work": "Work"}
+# Unlisted config dirs and containers get no segment.
+
+CURRENT_EXPORT_VERSION = "2"
+
+
+def account_tags() -> Dict[str, str]:
+    try:
+        raw = json.loads(CONFIG_PATH.read_text(encoding="utf-8")).get("account_tags") or {}
+    except Exception:
+        return {}
+    return {str(k): str(v) for k, v in raw.items()} if isinstance(raw, dict) else {}
+
+
+def account_tag_for_dir(config_dir: str) -> str:
+    target = Path(config_dir or Path.home() / ".claude").expanduser()
+    for key, tag in account_tags().items():
+        if not key.startswith("container:") and Path(key).expanduser() == target:
+            return tag
+    return ""
+
+
+def account_tag_for_claude_code(session_id: str) -> str:
+    """Desktop app Code sessions share ~/.claude but record their own account."""
+    base = Path.home() / "Library" / "Application Support"
+    for record in base.glob("Claude*/claude-code-sessions/*/*/*.json"):
+        try:
+            if json.loads(record.read_text(encoding="utf-8")).get("cliSessionId") != session_id:
+                continue
+        except Exception:
+            continue
+        account = record.parts[-3]
+        for key, tag in account_tags().items():
+            if key.startswith("container:"):
+                continue
+            try:
+                info = json.loads((Path(key).expanduser() / ".claude.json").read_text(encoding="utf-8"))
+                if info["oauthAccount"]["accountUuid"] == account:
+                    return tag
+            except Exception:
+                continue
+        return ""
+    return account_tag_for_dir(os.environ.get("CLAUDE_CONFIG_DIR", "").strip())
+
+
+def model_segment(model: str) -> str:
+    """'claude-sonnet-5-6[1m]' -> 'Sonnet-5-6'; unknown or synthetic -> ''."""
+    name = re.sub(r"\[.*?\]|-\d{8}$", "", (model or "").strip().rsplit("/", 1)[-1])
+    name = re.sub(r"^claude-", "", name)
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", name):
+        return ""
+    return name[:1].upper() + name[1:]
+
+
+def signature(tag: str, model: str, interface: str) -> str:
+    return "#" + "/".join(x for x in ("Claude", tag, model_segment(model), interface) if x)
+
+
+def demote_headings(text: str, level: int = 3) -> str:
+    parts = re.split(r"(```[\s\S]*?```|~~~[\s\S]*?~~~)", text)
+    found = [len(m) for part in parts[::2] for m in re.findall(r"^(#{1,6})\s", part, re.M)]
+    if not found or min(found) >= level:
+        return text
+    shift = level - min(found)
+    parts[::2] = [re.sub(r"^(#{1,6})(?=\s)", lambda m: "#" * min(6, len(m.group(1)) + shift), part, flags=re.M)
+                  for part in parts[::2]]
+    return "".join(parts)
+
+
+def parse_stamp(value: Any) -> Optional[datetime]:
+    """ISO string or epoch milliseconds."""
+    try:
+        if isinstance(value, (int, float)):
+            return datetime.fromtimestamp(value / 1000, tz=TZ_UTC8) if value else None
+        dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        return (dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).astimezone(TZ_UTC8)
+    except Exception:
+        return None
+
+
+def render_chat_markdown(parser_name: str, title: str, session_id: str, turns: List[Dict[str, Any]],
+                         tag: str, interface: str, url: str = "", agent: str = "claude",
+                         other_signature: str = "") -> str:
+    """turns: {role: user|assistant, ts, text, model?, attachments?}. Consecutive replies merge."""
+    merged: List[Dict[str, Any]] = []
+    for turn in turns:
+        item = dict(turn, ts=parse_stamp(turn.get("ts")), text=(turn.get("text") or "").strip())
+        if not item["text"] and not item.get("attachments"):
+            continue
+        if merged and item["role"] == "assistant" and merged[-1]["role"] == "assistant":
+            merged[-1]["text"] += "\n\n" + item["text"]
+            merged[-1]["model"] = merged[-1].get("model") or item.get("model")
+        else:
+            merged.append(item)
+    is_claude = agent == "claude"
+    model = next((t["model"] for t in reversed(merged)
+                  if t["role"] == "assistant" and model_segment(t.get("model", ""))), "")
+    author = signature(tag, model, interface) if is_claude else other_signature
+    stamps = [t["ts"] for t in merged if t["ts"]]
+    fmt = "%Y-%m-%d %H:%M:%S +08:00"
+
+    head = ["---", f"parser: {yaml_str(f'{parser_name} v{CURRENT_EXPORT_VERSION}')}", f"title: {yaml_str(title)}"]
+    if url:
+        head.append(f"url: {yaml_str(url)}")
+    head.append(f"session_id: {yaml_str(session_id)}")
+    if model:
+        head.append(f"model: {yaml_str(model)}")
+    if stamps:
+        head += [f"created_at: {yaml_str(stamps[0].strftime(fmt))}", f"updated_at: {yaml_str(stamps[-1].strftime(fmt))}"]
+    head += [f"exported_at: {yaml_str(datetime.now(TZ_UTC8).strftime(fmt))}", f"message_count: {len(merged)}"]
+    if author:
+        head.append(f"author: {yaml_str(author[1:])}")
+    head += ["tags:", f"  - {'Claude' if is_claude else agent.capitalize()}"]
+    if is_claude:
+        head.append(f"  - {author[1:]}")
+    head += ["---", "", f"# {title}", ""]
+
+    users = replies = 0
+    for turn in merged:
+        if turn["role"] == "user":
+            users += 1
+            head.append(f"## 👤 User {users}")
+            sign = signature(tag, "", interface) if is_claude else ""
+        else:
+            replies += 1
+            used = turn.get("model") or ""
+            head.append(f"## 🤖 {'Claude' if is_claude else agent.capitalize()} {replies}"
+                        + (f" ({used})" if model_segment(used) else ""))
+            sign = signature(tag, used, interface) if is_claude else other_signature
+        stamp = turn["ts"]
+        line = " ".join(x for x in (
+            f"<sup>{stamp:%Y%m%d} {stamp.hour}:{stamp:%M} +08:00</sup>" if stamp else "", sign) if x)
+        if line:
+            head.append(line)
+        head.append("")
+        if turn.get("attachments"):
+            head += ["> **Attachments:** " + ", ".join(f"`{n}`" for n in turn["attachments"]), ""]
+        if turn["text"]:
+            head += [demote_headings(turn["text"]), ""]
+    return "\n".join(head).rstrip() + "\n"
+
+
+def render_claude_code_markdown(path: Path, tag: str = "") -> Tuple[str, str]:
     """Render a local Claude Code transcript. Returns (title, markdown)."""
     titles: Dict[str, str] = {}
-    turns: List[Tuple[str, str, str]] = []  # role, timestamp, text
+    turns: List[Dict[str, Any]] = []
     seen: set = set()
     with path.open(encoding="utf-8", errors="replace") as handle:
         for line in handle:
@@ -1051,39 +1198,38 @@ def render_claude_code_markdown(path: Path) -> Tuple[str, str]:
             if not text or (uid and uid in seen):
                 continue
             seen.add(uid)
-            turns.append((role, str(row.get("timestamp") or ""), text))
+            turns.append({"role": role, "ts": row.get("timestamp"), "text": text,
+                          "model": str((row.get("message") or {}).get("model") or "")})
 
     if not turns:
         raise ValueError("No user or assistant text in this Claude Code transcript.")
-    first_user = next((t for r, _, t in turns if r == "user"), "")
+    first_user = next((t["text"] for t in turns if t["role"] == "user"), "")
     title = clean_title(titles.get("custom-title") or titles.get("ai-title") or first_user[:60]) or path.stem[:8]
-    lines = [
-        "---",
-        f"title: {yaml_str(title)}",
-        f"session_id: {yaml_str(path.stem)}",
-        'source: "claude-code-local"',
-        f"message_count: {len(turns)}",
-        f"exported_at: {yaml_str(datetime.now(TZ_UTC8).strftime('%Y-%m-%d %H:%M:%S +08:00'))}",
-        "---",
-        "",
-        f"# {title}",
-        "",
-    ]
-    user_idx, last_role = 0, ""
-    for role, ts, text in turns:
-        if role == "user":
-            user_idx += 1
-            lines.append(f"## 👤 User {user_idx}")
-        elif last_role != "assistant":
-            lines.append(f"## 🤖 Claude {max(user_idx, 1)}")
-        if role == "user" or last_role != "assistant":
-            stamp = format_sup_utc8(ts)
-            if stamp:
-                lines.append(f"<sup>{stamp}</sup>")
-            lines.append("")
-        lines.extend([text, ""])
-        last_role = role
-    return title, "\n".join(lines).rstrip() + "\n"
+    return title, render_chat_markdown("agy-export claude-code", title, path.stem, turns, tag, "Code")
+
+
+def render_orca_current(session_id: str, title: str) -> str:
+    with _orca_open_ro(ORCA_SESSION_DB) as con:
+        rec = json.loads(con.execute("SELECT record_json FROM agent_session_records WHERE session_id = ?",
+                                     (session_id,)).fetchone()[0])
+        rows = con.execute("SELECT message_role, payload_json FROM journal_items WHERE session_id = ? "
+                           "AND hidden = 0 AND kind = 'message' ORDER BY sequence", (session_id,)).fetchall()
+    agent = str(rec.get("provider") or "claude").strip().lower()
+    model = str((rec.get("options") or {}).get("model") or "").strip()
+    turns: List[Dict[str, Any]] = []
+    for role, payload in rows:
+        if role not in ("user", "assistant") or not payload:
+            continue
+        data = json.loads(payload)
+        text = "\n".join(str(b.get("text") or "") for b in (data.get("body") or {}).get("blocks") or []
+                         if isinstance(b, dict) and b.get("type") == "text")
+        turns.append({"role": role, "ts": data.get("observedAt"), "text": text,
+                      "model": model if role == "assistant" else ""})
+    account = rec.get("launchedAccount") or rec
+    home = (account.get("accountHome") or {}).get("path") or ""
+    return render_chat_markdown("agy-export orca", title, session_id, turns,
+                                account_tag_for_dir(home) if agent == "claude" else "", "Orca",
+                                agent=agent, other_signature=_orca_format_model_hashtag(agent, model))
 
 
 def export_current_conversation(out_root: Optional[Path] = None) -> Dict[str, Any]:
@@ -1094,14 +1240,16 @@ def export_current_conversation(out_root: Optional[Path] = None) -> Dict[str, An
     orca_id = os.environ.get("ORCA_AGENT_SESSION_ID", "").strip()
     cc_id = os.environ.get("CLAUDE_CODE_SESSION_ID", "").strip()
     # An Orca chat also has a provider session underneath; Orca's own record is the full one.
-    if orca_id and any(it["id"] == orca_id for it in discover_orca_items()):
-        title, markdown = render_orca_markdown("chat", orca_id, convert_wikilinks=False)
+    item = next((it for it in discover_orca_items() if it["id"] == orca_id), None) if orca_id else None
+    if item is not None:
+        title = str(item.get("title") or orca_id[:8])
+        markdown = render_orca_current(orca_id, title)
         source, item_id = "orca", orca_id
     else:
         path = find_claude_code_transcript(cc_id) if cc_id else None
         if path is None:
             raise ValueError("Cannot identify this conversation: no Orca record and no Claude Code transcript.")
-        title, markdown = render_claude_code_markdown(path)
+        title, markdown = render_claude_code_markdown(path, account_tag_for_claude_code(cc_id))
         source, item_id = "claude-code", cc_id
     result = save_autoexport(root, source, item_id, title, markdown)
     result["path"] = str(root / AUTOEXPORT_SOURCES[source] / result["file"])
@@ -1137,7 +1285,9 @@ _CLAUDE_FETCH_JS = r"""
  let branch = [];
  for (let m = byId.get(d.current_leaf_message_uuid); m; m = byId.get(m.parent_message_uuid)) branch.unshift(m);
  if (!branch.length) branch = d.chat_messages;
- return {messages: branch.map(m => ({role: m.sender === 'human' ? 'user' : 'assistant', ts: m.created_at || '',
+ return {model: d.model || '', messages: branch.map(m => ({role: m.sender === 'human' ? 'user' : 'assistant', ts: m.created_at || '',
+   model: m.sender === 'human' ? '' : (m.model || (m.metadata && m.metadata.model) || d.model || ''),
+   attachments: [...new Set([...(m.attachments || []), ...(m.files || [])].map(f => f.file_name || f.name).filter(Boolean))],
    text: (m.content || []).filter(b => b.type === 'text').map(b => b.text || '').join('\n\n') || m.text || ''}))};
 """
 
@@ -1302,23 +1452,16 @@ def pick_claude_chat(rows: List[Dict[str, str]], title: str = "",
     return rows[0], ""
 
 
-def render_claude_app_markdown(chat_id: str, title: str, messages: List[Dict[str, str]]) -> Tuple[str, str, int]:
+def render_claude_app_markdown(chat_id: str, title: str, messages: List[Dict[str, Any]],
+                               tag: str = "") -> Tuple[str, str, int]:
     """Returns (title, markdown, message count)."""
-    turns: List[str] = []
-    for m in messages:
-        text = (m.get("text") or "").strip()
-        if not text:
-            continue
-        who = "User" if m["role"] == "user" else "Claude"
-        when = f" ({_claude_time(m['ts']).astimezone(TZ_UTC8):%Y-%m-%d %H:%M})" if m.get("ts") else ""
-        turns.append(f"## {who}{when}\n\n{text}\n")
-        if not title and who == "User":
-            title = text.split("\n")[0][:40]
+    turns = [m for m in messages if (m.get("text") or "").strip() or m.get("attachments")]
+    if not title:
+        title = next((m["text"].strip().split("\n")[0][:40] for m in turns if m["role"] == "user" and m.get("text")), "")
     title = clean_title(title) or chat_id
-    head = ["---", f"title: {json.dumps(title, ensure_ascii=False)}", f"session_id: {chat_id}",
-            "source: claude-app", f"message_count: {len(turns)}",
-            f"exported_at: {datetime.now(TZ_UTC8):%Y-%m-%dT%H:%M:%S+08:00}", "---", "", f"# {title}", ""]
-    return title, "\n".join(head) + "\n" + "\n".join(turns), len(turns)
+    markdown = render_chat_markdown("agy-export claude-app", title, chat_id, turns, tag, "Chat",
+                                    url="https://claude.ai/chat/" + chat_id)
+    return title, markdown, int(re.search(r"^message_count: (\d+)$", markdown, re.M).group(1))
 
 
 def export_claude_app_chat(container: str, title: str = "", out_root: Optional[Path] = None) -> Dict[str, Any]:
@@ -1330,7 +1473,8 @@ def export_claude_app_chat(container: str, title: str = "", out_root: Optional[P
         if chat is None:
             return {"ok": False, "status": "ask", "error": question}
         messages = tab.run(_CLAUDE_FETCH_JS, {"org": chat["org"], "uuid": chat["uuid"]})["messages"]
-    name, markdown, count = render_claude_app_markdown(chat["uuid"], chat["name"], messages)
+    name, markdown, count = render_claude_app_markdown(chat["uuid"], chat["name"], messages,
+                                                     account_tags().get("container:" + container, ""))
     result = save_autoexport(root, "claude", chat["uuid"], name, markdown)
     result.update(title=name, messages=count, path=str(root / AUTOEXPORT_SOURCES["claude"] / result["file"]),
                   chat_updated=f"{_claude_time(chat['updated_at']).astimezone(TZ_UTC8):%Y-%m-%d %H:%M} (UTC+8)")
