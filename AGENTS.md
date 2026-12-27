@@ -50,3 +50,13 @@ Git author for this repo: `Aiuanyu <aiuanyu777@gmail.com>`
 - Requires `X-AutoExport-Token` (`~/.config/agy-export/auto_export_token`); web-page Origins and non-loopback Hosts are rejected. Keep it that way: this route writes files.
 - A capture shorter than 60% of the saved file is rejected (half-loaded page guard).
 - `GET /autoexport/<name>.user.js` serves locally built userscripts that contain the token. Never add CORS headers to it, and never commit built scripts.
+
+## Access control (all routes)
+
+Every request passes `check_access` (`Handler.parse_request`) before routing. Rejected: non-loopback `X-Forwarded-For`, unknown `Host`, unlisted `Origin`, and cross-site requests without `Origin` (except top-level page navigation). CORS echoes allowed origins only, never `*`.
+
+- Allowlist: `~/.config/agy-export/allowlist.json` (re-read per request). Entries carry `who`, `why`, `added`.
+- Blocked log: `~/.config/agy-export/blocked.log` (size-capped; no bodies, query strings or tokens).
+- CLI: `agy-export access list|blocked|allow|remove|mode`. `mode observe` logs without blocking.
+- GM_xmlhttpRequest under Violentmonkey on Firefox sends no `Origin` and `Sec-Fetch-Site: same-origin`; other managers may differ, check `access blocked` first.
+- Tests: `python3 -B -m unittest discover -s tests`.

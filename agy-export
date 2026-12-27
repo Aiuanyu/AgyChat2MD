@@ -986,6 +986,184 @@ def save_autoexport(root: Path, source: str, item_id: str, title: str, markdown:
     return {"ok": True, "status": status, "file": path.name}
 
 
+# --- Access control: who may talk to the local server ---
+#
+# The rules live in ~/.config/agy-export/allowlist.json and are re-read on every
+# request, so edits apply without a restart. See `agy-export access --help`.
+
+ACCESS_ALLOWLIST_PATH = Path.home() / ".config" / "agy-export" / "allowlist.json"
+ACCESS_BLOCKED_PATH = Path.home() / ".config" / "agy-export" / "blocked.log"
+ACCESS_BLOCKED_MAX_BYTES = 256 * 1024  # plus one rotated copy
+ACCESS_PAGE_PATHS = ("/", "/dashboard", "/view/")
+_ACCESS_LOCK = threading.Lock()
+
+
+def _today() -> str:
+    return datetime.now(TZ_UTC8).strftime("%Y-%m-%d")
+
+
+def default_access_config() -> Dict[str, Any]:
+    return {
+        "mode": "enforce",
+        "allow": [
+            {"type": "origin", "value": "moz-extension://*", "who": "Userscript managers (Firefox family)",
+             "why": "Built-in default", "added": _today()},
+            {"type": "origin", "value": "chrome-extension://*", "who": "Userscript managers (Chromium family)",
+             "why": "Built-in default", "added": _today()},
+        ],
+    }
+
+
+def save_access_config(cfg: Dict[str, Any]) -> None:
+    ACCESS_ALLOWLIST_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = ACCESS_ALLOWLIST_PATH.with_name(ACCESS_ALLOWLIST_PATH.name + ".tmp")
+    tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(str(tmp), str(ACCESS_ALLOWLIST_PATH))
+
+
+def load_access_config() -> Dict[str, Any]:
+    """Read the allowlist; create it on first use. A broken file means built-in defaults."""
+    try:
+        if not ACCESS_ALLOWLIST_PATH.exists():
+            save_access_config(default_access_config())
+        cfg = json.loads(ACCESS_ALLOWLIST_PATH.read_text(encoding="utf-8"))
+        if isinstance(cfg, dict) and isinstance(cfg.get("allow"), list):
+            return cfg
+        raise ValueError("allow list missing")
+    except (OSError, ValueError) as exc:
+        sys.stderr.write(f"allowlist.json unreadable, using defaults: {exc}\n")
+        return default_access_config()
+
+
+def _allowed_values(cfg: Dict[str, Any], kind: str) -> List[str]:
+    return [str(e.get("value") or "") for e in cfg.get("allow", []) if isinstance(e, dict) and e.get("type") == kind]
+
+
+def check_access(headers: Any, method: str, path: str, port: int, cfg: Dict[str, Any]) -> str:
+    """Return "" when the request is allowed, else a short reason."""
+    forwarded = (headers.get("X-Forwarded-For") or "").strip()
+    if forwarded and any(ip.strip() not in ("127.0.0.1", "::1") for ip in forwarded.split(",")):
+        return "forwarded-from-network"
+
+    host = (headers.get("Host") or "").strip().lower()
+    if host not in (f"127.0.0.1:{port}", f"localhost:{port}") and host not in _allowed_values(cfg, "host"):
+        return "host"
+
+    origin = (headers.get("Origin") or "").strip()
+    if origin:
+        if origin.lower() == f"http://{host}":
+            return ""
+        for value in _allowed_values(cfg, "origin"):
+            if origin == value or (value.endswith("://*") and origin.startswith(value[:-1])):
+                return ""
+        return "origin"
+
+    # No Origin: command line clients send nothing; userscript managers and our own
+    # pages say same-origin. A web page elsewhere cannot fake this header.
+    if (headers.get("Sec-Fetch-Site") or "none") in ("same-origin", "none"):
+        return ""
+    if (
+        method == "GET"
+        and headers.get("Sec-Fetch-Mode") == "navigate"
+        and headers.get("Sec-Fetch-Dest") == "document"
+        and (path in ACCESS_PAGE_PATHS[:2] or path.startswith(ACCESS_PAGE_PATHS[2]))
+    ):
+        return ""  # a link to the dashboard or a reader page; the linking site cannot read it
+    return "cross-site"
+
+
+def record_blocked(headers: Any, method: str, path: str, reason: str, enforced: bool) -> None:
+    """Append one JSON line. Never stores query strings, bodies or tokens."""
+    entry = {
+        "time": datetime.now(TZ_UTC8).strftime("%Y-%m-%d %H:%M:%S"),
+        "reason": reason,
+        "origin": (headers.get("Origin") or "")[:200],
+        "host": (headers.get("Host") or "")[:200],
+        "method": method[:10],
+        "path": path[:200],
+        "fetch_site": (headers.get("Sec-Fetch-Site") or "")[:20],
+        "enforced": enforced,
+    }
+    try:
+        with _ACCESS_LOCK:
+            ACCESS_BLOCKED_PATH.parent.mkdir(parents=True, exist_ok=True)
+            if ACCESS_BLOCKED_PATH.exists() and ACCESS_BLOCKED_PATH.stat().st_size > ACCESS_BLOCKED_MAX_BYTES:
+                os.replace(str(ACCESS_BLOCKED_PATH), str(ACCESS_BLOCKED_PATH) + ".1")
+            with ACCESS_BLOCKED_PATH.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except OSError as exc:
+        sys.stderr.write(f"cannot write blocked log: {exc}\n")
+
+
+def summarize_blocked() -> List[Dict[str, Any]]:
+    """Group blocked requests by source, newest first."""
+    groups: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+    for path in (Path(str(ACCESS_BLOCKED_PATH) + ".1"), ACCESS_BLOCKED_PATH):
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            try:
+                e = json.loads(line)
+                key = (e["reason"], e["origin"], e["host"])
+                group = groups.setdefault(key, {"reason": e["reason"], "origin": e["origin"], "host": e["host"], "count": 0})
+                group.update(count=group["count"] + 1, last=e["time"], request=f"{e['method']} {e['path']}")
+            except (ValueError, KeyError):
+                continue
+    return sorted(groups.values(), key=lambda g: g["last"], reverse=True)
+
+
+def run_access_command(args: argparse.Namespace) -> int:
+    cfg = load_access_config()
+    if args.access_cmd == "list":
+        print(f"mode: {cfg.get('mode', 'enforce')}    file: {ACCESS_ALLOWLIST_PATH}")
+        for e in cfg["allow"]:
+            print(f"  {e.get('type'):6}  {e.get('value')}  | {e.get('who')} | {e.get('why')} | {e.get('added')}")
+        return 0
+    if args.access_cmd == "blocked":
+        groups = summarize_blocked()
+        if not groups:
+            print("Nothing blocked.")
+        for n, g in enumerate(groups[:20], 1):
+            print(f"[{n}] {g['last']}  x{g['count']}  {g['reason']}  origin={g['origin'] or '-'}  host={g['host']}  {g['request']}")
+        if groups:
+            print("Open one with: agy-export access allow <number> --who ... --why ...")
+        return 0
+    if args.access_cmd == "mode":
+        cfg["mode"] = args.value
+        save_access_config(cfg)
+        print(f"mode: {args.value}")
+        return 0
+    value = args.value
+    kind = "origin" if "://" in value else "host"
+    if value.isdigit():
+        groups = summarize_blocked()
+        if not 0 < int(value) <= len(groups):
+            sys.stderr.write("No blocked entry with that number.\n")
+            return 1
+        group = groups[int(value) - 1]
+        if group["reason"] not in ("origin", "host"):
+            sys.stderr.write(f"'{group['reason']}' cannot be opened by adding a source.\n")
+            return 1
+        kind, value = group["reason"], group[group["reason"]]
+    value = value.lower() if kind == "host" else value.rstrip("/")
+    rest = [e for e in cfg["allow"] if not (e.get("type") == kind and e.get("value") == value)]
+    if args.access_cmd == "remove":
+        if len(rest) == len(cfg["allow"]):
+            sys.stderr.write("Not in the list.\n")
+            return 1
+        cfg["allow"] = rest
+    else:
+        if value in ("null", "*"):
+            sys.stderr.write("Refusing to allow every sandboxed or unknown page.\n")
+            return 1
+        cfg["allow"] = rest + [{"type": kind, "value": value, "who": args.who, "why": args.why, "added": _today()}]
+    save_access_config(cfg)
+    print(f"{args.access_cmd}: {kind} {value}")
+    return 0
+
+
 def _is_loopback_host(host: str) -> bool:
     return host.split(":")[0] in ("127.0.0.1", "localhost")
 
@@ -5477,10 +5655,30 @@ def run_gui(port: int, open_browser: bool = True, archive_dir: Optional[Path] = 
         def log_message(self, format: str, *args: Any) -> None:
             pass
 
+        def parse_request(self) -> bool:
+            # Gate every method here, before any handler can read data or cause side effects.
+            if not super().parse_request():
+                return False
+            cfg = load_access_config()
+            path = urllib.parse.urlparse(self.path).path
+            reason = check_access(self.headers, self.command, path, self.server.server_address[1], cfg)
+            enforced = cfg.get("mode") != "observe"
+            if reason:
+                record_blocked(self.headers, self.command, path, reason, enforced)
+            self._cors_ok = not reason or not enforced
+            if self._cors_ok:
+                return True
+            self.close_connection = True
+            self._send_json(403, {"ok": False, "error": f"Blocked ({reason}). See: agy-export access blocked"})
+            return False
+
         def _send_cors(self) -> None:
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "*")
+            origin = self.headers.get("Origin")
+            if origin and getattr(self, "_cors_ok", False):
+                self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Vary", "Origin")
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                self.send_header("Access-Control-Allow-Headers", "Content-Type, X-AutoExport-Token")
 
         def _send_json(self, status: int, data: Any) -> None:
             body = json.dumps(data, ensure_ascii=False).encode("utf-8")
@@ -6018,6 +6216,18 @@ def main() -> int:
     p_oe.add_argument("--vault-dir", help="Obsidian vault root for [[wikilinks]]")
     p_oe.add_argument("--no-wikilinks", action="store_true")
 
+    p_acc = sub.add_parser("access", help="Show blocked sources and edit the allowlist")
+    acc_sub = p_acc.add_subparsers(dest="access_cmd", required=True)
+    acc_sub.add_parser("list", help="Show the allowlist and mode")
+    acc_sub.add_parser("blocked", help="Show recently blocked sources")
+    p_allow = acc_sub.add_parser("allow", help="Allow an origin, a host, or a number from `blocked`")
+    p_allow.add_argument("value")
+    p_allow.add_argument("--who", required=True, help="Who uses this source")
+    p_allow.add_argument("--why", required=True, help="Why it is opened")
+    p_rm = acc_sub.add_parser("remove", help="Remove an origin or host")
+    p_rm.add_argument("value")
+    p_mode = acc_sub.add_parser("mode", help="enforce (default) or observe (log only)")
+    p_mode.add_argument("value", choices=["enforce", "observe"])
     sub.add_parser("autoexport-token", help="Create (if needed) the auto export token file")
 
     p_exp = sub.add_parser("export", help="Export a conversation to Markdown")
@@ -6035,7 +6245,7 @@ def main() -> int:
         parser.print_help()
         return 0
 
-    if sys.argv[1] not in ("list", "gui", "serve", "export", "notify-test", "orca", "autoexport-token", "-h", "--help"):
+    if sys.argv[1] not in ("list", "gui", "serve", "export", "notify-test", "orca", "autoexport-token", "access", "-h", "--help"):
         if sys.argv[1] == "--gui":
             sys.argv[1] = "gui"
         else:
@@ -6108,6 +6318,9 @@ def main() -> int:
                 print(f"Exported to {out_path}")
             return 0
         return 0
+
+    if args.cmd == "access":
+        return run_access_command(args)
 
     if args.cmd == "autoexport-token":
         autoexport_token()
